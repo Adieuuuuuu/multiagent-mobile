@@ -1,0 +1,51 @@
+# 已验收体验与性能红线（防回退台账）
+
+> 用途：如果你要修改前端、共享状态、桌面桥、Worker 或适配器，先读本文件；改完对照自查，避免修一个问题时把已调好的体验（刷新速度、首屏、实时状态、交互手感、黑白视觉）改坏。
+>
+> 公开仓库不包含内部测试夹具；验证以 `npm run check`、`npm run build`、真实浏览器/手机操作、桥日志与线上健康检查为准。
+
+## 1. 性能与刷新红线（必须用真实链路验证，不能只看构建通过）
+
+| 编号 | 保护项 | 硬红线 | 敏感热路径文件 | 验证方式 |
+|---|---|---|---|---|
+| **P1** | 首页下拉刷新 / 主动刷新 | 桌面桥在线、常规网络下 **1–2 秒内完成**（桥侧 `refresh_snapshot` 常规 `< 1s`，手机端到端 `< 2s`），不得退化到 5–10 秒；离线时不空转等待超时。禁止在刷新热路径加多余串行 RPC、同步阻塞，或丢掉增量同步导致每次强制传 300KB+ 全量快照/多次重试。 | `web/src/App.tsx`（`handleRefresh` / `requestRefresh` / `resolveRefreshSnapshot`）、`worker/src/hub-do.ts`（`/refresh` / `snapshot_patch`）、`bridge/src/hub-client.ts`（`refresh_snapshot`）与三端 `listSessions` | 查桥日志 `refresh_snapshot` 实测 ms；实测真实链路 `/api/refresh` + 状态回落总耗时。 |
+| **P2** | 首屏加载与 SW 更新 | 打开 PWA 不得出现“列表刚出来又整页刷新二次转圈”；SW 更新（`controllerchange`）只允许在页面 `hidden` 且无写入时静默交接，**可见页严禁自动 `window.location.reload()`**。 | `web/src/main.tsx`、`web/public/sw.js` | 本地/线上二次打开确认无多余 reload；新版本发布后确认可见页不会突然刷新。 |
+| **P3** | 进入会话与刷新无闪烁 | 首次进入/切换会话只转一次加载圈并直接显示最新详情（不用旧缓存占屏）；**已加载会话**在重连、前台恢复、静默刷新时原地更新，严禁清空消息、重置滚动或打断输入框/草稿。 | `web/src/App.tsx`（`loadSessionDetail`）、`web/src/components/ChatView.tsx` | 在手机/移动视口反复进入会话、切后台再回来、重连，确认不闪屏、不丢草稿。 |
+| **P4** | 大文件与超大会话不阻塞 | 超大 Claude/Codex 会话（几十 MB JSONL）不得阻塞列表刷新或击穿 Cloudflare WS 1 MiB 帧上限；桥传输裁剪与 `(mtime, size)` 缓存必须有效。 | `bridge/src/adapters/*.ts`、`bridge/src/hub-client.ts` | 用真实长会话检查首页与详情耗时，看桥日志是否阻塞。 |
+
+## 2. 实时状态、未读与排序红线
+
+| 编号 | 保护项 | 硬红线 | 敏感热路径文件 | 验证方式 |
+|---|---|---|---|---|
+| **S1** | 会话排序与 `updatedAt` | **禁止用文件 `mtime` 当 `updatedAt`**；必须取最后一条真实对话记录时间，列表与详情一致，防止桌面端写元数据行导致旧会话冒顶。 | `bridge/src/adapters/claude.ts`、`codex.ts`、`antigravity.ts` | 用真实会话核对列表与详情时间、排序一致。 |
+| **S2** | 短任务完成不闪 Idle | 发送后回到首页，短任务（含 25s 已读抑制窗口内）完成必须直接 `Running → Unread`，不得先落 `Idle` 再跳 `Unread`；已读后 25s 内不得被旧快照把 `unread` 写回。 | `web/src/session-snapshot.ts`、`web/src/App.tsx` | 实测发送短消息后返回首页观察状态变化。 |
+| **S3** | 动作后状态防回写 | 发送/插队/回答/新建后，动作前的旧 `idle` / `waiting` 快照不得把本地乐观 `running` 覆盖回旧状态；subagent 仍在运行时不得标已完成。 | `web/src/App.tsx`、`web/src/session-snapshot.ts`、`bridge/src/hub-client.ts`、`bridge/src/alert-tracker.ts` | 实测发送/回答后观察状态与 subagent 是否闪烁。 |
+| **S4** | 中断与用户取消分离 | 用户主动取消（如 `[Request interrupted by user]`）不是异常中断，不得弹“已中断”或自动续跑；桥重启必须先检查 `/health.activeSessions`，绝不强杀正在跑的 Claude/Codex 回合。 | `bridge/src/adapters/claude.ts`、`scripts/bridge-ctl.mjs`、`bridge/src/hub-client.ts` | 核对桥日志与 health 输出；需要重启时确认活跃回合被保护。 |
+
+## 3. 核心交互与多端适配红线
+
+| 编号 | 保护项 | 硬红线 | 敏感热路径文件 | 验证方式 |
+|---|---|---|---|---|
+| **U1** | 输入框、键盘与弹层位置 | 回车换行不误发；底部工具栏对齐、无多余右侧滚动条；软键盘弹起时输入框与底部弹层（含 iPad 横屏）自动避让；已有会话输入框**禁止**出现切换 Agent 入口。 | `web/src/components/ChatView.tsx`、`NewChatView.tsx`、`web/src/App.tsx`、`web/src/styles/app.css` | 在手机/iPad 视口实际输入多行与多行草稿，确认键盘避让与工具栏对齐。 |
+| **U2** | 分层返回栈与草稿保留 | 侧滑/返回逐层关闭弹窗（FileDiff → Files → Chat → Home）不直接退出 PWA；点完成通知胶囊跳转后，返回必须回到跳转前的页面（含搜索抽屉关键词、新建页、设置页）；切换会话/返回/刷新/发送失败不丢草稿与附件。 | `web/src/hooks/useNavigationStack.ts`、`useDrafts.ts`、`App.tsx` | 手动走一遍搜索 → 会话 → 返回、通知跳转 → 返回、切会话草稿保留。 |
+| **U3** | 新建与发送 0ms 即时反馈 | 点发送立即上屏真实用户文本/缩略图与诚实进度（不造假步骤/时长）；新建页默认项目走 `recentProjectId` → 首个真实项目，不默认选虚拟「无项目」（但「无项目」在列表置顶）。 | `web/src/App.tsx`、`NewChatView.tsx`、`shared/format.ts` | 新建会话时检查默认项目与发送后的即时应答。 |
+| **U4** | 全局禁选字与宽屏侧栏 | 除输入控件外禁用浏览器文字选中与系统长按菜单；宽屏加载圈居中于右栏、侧栏 Agent 胶囊随宽度平滑缩放且 `All` 保持胶囊形。 | `web/src/pwa-viewport.ts`、`useSidebarFilterPills.ts`、`App.tsx`、`app.css` | 在手机视口长按正文、在 iPad/宽屏缩放窗口验证。 |
+| **U5** | 首页搜索抽屉交互 | 搜索复用标准 `BottomSheet`（把手、动画、遮罩、返回关闭）；右侧 `×` 仅清空输入并留在抽屉；空查询展示最近搜索历史（≤8 条），有关键词时抽屉内平铺直出会话；点进会话返回时保留搜索抽屉与关键词（不自动弹键盘）。 | `HomeView.tsx`、`BottomSheet.tsx`、`useNavigationStack.ts`、`App.tsx`、`app.css` | 手动执行搜索 → 点进会话 → 返回，确认关键词、滚动位置与键盘行为。 |
+| **U6** | 全屏文件预览与 Excel 真网格 | 文件预览统一为全屏抽屉；操作栏不放「本机打开 (WPS)」，PDF/Word/PPT 不显示多余切换条；Excel 使用全高二维可拖动网格（列标/行号/合并单元格/冻结表头/底部 Sheet/缩放），禁止回退成单列文本；翻页走批量 `file_pdf_pages` 且媒体接口鉴权后命中边缘缓存。 | `FileViewerSheet.tsx`、`BottomSheet.tsx`、`bridge/src/file-reader.ts`、`worker/src/index.ts` | 用真实 PDF / Excel / Word 文件打开预览，滑动翻页并检查返回栈。 |
+| **U7** | 排队消息与底部堆叠顺序 | 底部浮栏自上而下固定「Subagent → Background Task → 排队消息 → 输入框」；多条排队不放「清空全部」；展开箭头收起朝上、展开朝下；点正文弹 `QueuePreviewSheet` 可滑动看全文并执行立即发送/编辑/取消；拖拽排序用对称中点判定。 | `QueueSheets.tsx`、`ChatView.tsx`、`app.css` | 在运行中连续发送多条消息，拖动排序并展开/预览。 |
+
+## 4. 视觉与三端统一红线
+
+| 编号 | 保护项 | 硬红线 | 敏感热路径文件 | 验证方式 |
+|---|---|---|---|---|
+| **V1** | 黑白单色 UI + 图标直出 | 除厂商/模型 Logo、可点击蓝链、diff 红绿与危险/状态语义色外，全 UI 黑白/中性灰；新界面复用现有组件与 tokens；SVG/图标直接展示，严禁外套多余灰色圆角框；浅/深色状态栏与浮动胶囊视觉对称。 | `web/src/styles/app.css`、`web/src/components/*.tsx` | 在浅色/深色/系统自动深色三种模式下目视检查并截图比对。 |
+| **V2** | 无境外阻塞外链 + PWA 规范 | 严禁 `fonts.googleapis.com` 等境外 CDN；`manifest.webmanifest` 含显式 `id`/拆分 `any`+`maskable` 图标；`sw.js` 永不缓存 `/api/*`；`wrangler.jsonc` 不写 `routes`。 | `web/index.html`、`web/public/manifest.webmanifest`、`web/public/sw.js`、`wrangler.jsonc` | `npm run build` + 部署后无代理直连核验 `/`、`/manifest.webmanifest`、`/sw.js`。 |
+| **V3** | 三端统一（AGY / Claude / Codex） | 三端共有能力同步落地并归一化到 `shared/protocol.ts`；前端不写死某 Agent 特例；改一端不得破坏另两端既有行为；Markdown 表格 `<br>`/行内代码保护、工具调用摘要样式三端共享生效。 | `shared/protocol.ts`、`shared/format.ts`、`MarkdownBody.tsx`、`CodexWorkGroup.tsx`、`bridge/src/adapters/*.ts` | `npm run check` + `npm run smoke:adapters` + 三端真实会话逐一走读/切换核对。 |
+
+## 5. 改动后的最小防回退检查单
+
+- [ ] **原文逐条回核**：若需求来自文档/反馈，按原文每条（含子句、样式/交互细节、三端范围）逐条对照，无漏项或理解偏差。
+- [ ] **Diff 热路径审计**：通读 `git diff` 涉及的所有共享文件（`App.tsx` / `hub-client.ts` / `hub-do.ts` / `app.css` / 三端适配器），确认未在刷新/首屏热路径加阻塞或破坏上表红线。
+- [ ] **构建与配置检查**：`npm run check && npm run build`；改动 Worker 后加 `npx wrangler deploy --dry-run --outdir .wrangler/dry-run`。
+- [ ] **真实链路核查（非 mock）**：若触碰刷新/快照/WS/DO/适配器，实测真实端到端耗时（仍在 1–2s 基线内）与桥日志耗时，并核验云服务/持久化真实状态。
+- [ ] **红线台账同步**：本轮新调优的体验/性能成果补 1 行到本文件。

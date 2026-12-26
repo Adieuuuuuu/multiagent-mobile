@@ -1,0 +1,40 @@
+{
+  "name": "multiagent-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build:web": "vite build",
+    "build": "npm run build:web",
+    "dev:web": "vite --port 5187 --host 127.0.0.1",
+    "dev:worker": "wrangler dev --port 8797 --ip 127.0.0.1 --local",
+    "dev:bridge": "tsx watch bridge/src/index.ts",
+    "bridge:start": "tsx bridge/src/index.ts",
+    "bridge:up": "node scripts/bridge-ctl.mjs up",
+    "bridge:status": "node scripts/bridge-ctl.mjs status",
+    "bridge:logs": "node scripts/bridge-ctl.mjs logs",
+    "bridge:down": "node scripts/bridge-ctl.mjs down",
+    "bridge:restart": "node scripts/bridge-ctl.mjs restart",
+    "smoke:adapters": "tsx scripts/smoke-adapters.mjs",
+    "pair": "node scripts/pair.mjs",
+    "set-passcode": "node scripts/set-passcode.mjs"
+  },
+  "dependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250409.0",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.4",
+    "wrangler": "^4.176.1"
+  }
+}

@@ -1,0 +1,12 @@
+# Copy to .dev.vars (never commit .dev.vars!) or run `npm run set-passcode` to generate it.
+APP_PASSCODE=change-me-strong-passcode
+SESSION_SECRET=change-me-random-64-hex
+BRIDGE_TOKEN=change-me-random-64-hex
+
+# Optional bridge settings (can also live in bridge/.env):
+# HOST_NAME=My-PC
+# CLOUD_WS_URL=ws://127.0.0.1:8797/api/bridge/ws
+# BRIDGE_HEALTH_PORT=4320
+# CODEX_WS_URL=ws://127.0.0.1:14567
+# MULTIAGENT_PROJECTS_ROOT=C:\Users\you\Agent\Projects
+# MULTIAGENT_EXTRA_READ_ROOTS=D:\MyExtraFolder

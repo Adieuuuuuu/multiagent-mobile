@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0, user-scalable=no, interactive-widget=resizes-content"
+    />
+    <title>MultiAgent</title>
+    <meta id="theme-color-meta" name="theme-color" content="#ffffff" />
+    <meta id="color-scheme-meta" name="color-scheme" content="light dark" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta id="apple-status-bar-meta" name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="MultiAgent" />
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('agm_theme');
+          if (t !== 'light' && t !== 'dark' && t !== 'auto') t = 'auto';
+          var dark = t === 'dark' || (t === 'auto' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var bg = dark ? '#000000' : '#ffffff';
+          document.documentElement.dataset.theme = t;
+          document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
+          document.documentElement.style.backgroundColor = bg;
+          var tc = document.getElementById('theme-color-meta');
+          if (tc) tc.setAttribute('content', bg);
+          var cs = document.getElementById('color-scheme-meta');
+          if (cs) cs.setAttribute('content', dark ? 'dark' : 'light');
+          var asb = document.getElementById('apple-status-bar-meta');
+          if (asb) asb.setAttribute('content', dark ? 'black' : 'default');
+        } catch (e) {}
+        // Separate try block: a blocked localStorage/media query must not skip the standalone
+        // viewport bootstrap. Keep in sync with web/src/pwa-viewport.ts: iOS/iPadOS standalone
+        // uses 100vh (innerHeight and dvh under-report by the top safe area on iPadOS 26 → bottom
+        // gap), and iPad standalone reserves a solid top band below the status bar so iPadOS 26's
+        // system scroll-edge blur does not smear the header.
+        try {
+          var nav = window.navigator || {};
+          if (nav.standalone === true) {
+            document.documentElement.style.setProperty('--app-height', '100vh');
+            var ua = nav.userAgent || '';
+            var isIPad = /iPad/.test(ua) || (nav.platform === 'MacIntel' && (nav.maxTouchPoints || 0) > 1);
+            if (isIPad) document.documentElement.dataset.pwaTopRamp = 'true';
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/icons/favicon-16.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <style>
+      .boot-splash {
+        width: 100%;
+        height: 100%;
+        min-height: var(--app-height, 100dvh);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #ffffff;
+      }
+      .boot-splash-ring {
+        width: 26px;
+        height: 26px;
+        border-radius: 50%;
+        border: 2.4px solid #dedede;
+        border-top-color: #111111;
+        animation: boot-spin 0.72s linear infinite;
+      }
+      :root[data-theme="dark"] .boot-splash {
+        background: #000000;
+      }
+      :root[data-theme="dark"] .boot-splash-ring {
+        border-color: #323232;
+        border-top-color: #f4f4f6;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root[data-theme="auto"] .boot-splash {
+          background: #000000;
+        }
+        :root[data-theme="auto"] .boot-splash-ring {
+          border-color: #323232;
+          border-top-color: #f4f4f6;
+        }
+      }
+      @keyframes boot-spin {
+        to { transform: rotate(360deg); }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"><div class="boot-splash" aria-label="加载中"><span class="boot-splash-ring"></span></div></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

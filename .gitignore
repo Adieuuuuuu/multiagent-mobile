@@ -1,0 +1,19 @@
+node_modules/
+dist/
+.wrangler/
+.dev.vars
+bridge/.env
+bridge/.bridge.pid
+bridge/.bridge-watchdog.pid
+bridge/.bridge-watchdog.heartbeat
+bridge/.bridge.log
+bridge/.bridge.log.err
+bridge/.claude-active-runs.json
+bridge/.claude-active-runs.json.tmp
+bridge/.claude-run-outcomes.json
+bridge/.claude-run-outcomes.json.tmp
+bridge/.send-dedupe.json
+bridge/.send-dedupe.json.tmp
+Upload Files/
+*.log
+NUL

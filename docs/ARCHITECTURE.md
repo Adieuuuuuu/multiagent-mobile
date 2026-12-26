@@ -1,0 +1,51 @@
+# 架构与安全设计
+
+## 1. 总体链路
+
+```text
+手机 PWA（React + TypeScript + Vite，web/）
+   │  HTTPS REST (/api/*) + 同源 WSS (/api/ws)
+   │  鉴权：HttpOnly + Secure + SameSite=Lax 会话 Cookie（365 天），或一次性点击配对链接
+   ▼
+Cloudflare Worker + Durable Object（RelayHub，WebSocket Hibernation API）
+   │  静态资源：env.ASSETS（构建产物 dist/web）
+   │  实时状态 + 离线只读快照缓存（DO storage，到期落盘 + 唤醒 flush）
+   │  快照增量同步：bridge → DO snapshot_patch / DO → 客户端 state_patch（seq/baseSeq 协商 + 全量回退）
+   │  多设备订阅：subscribe_sessions 订阅集合（≤16 会话）
+   │  RPC 复用转发（reqId 超时管理）
+   │  可选 R2：大文件上传中转与 >600 KB 文件下载（TEMP_UPLOADS 绑定）
+   ▲
+   │  出站 WSS（/api/bridge/ws，Authorization: Bearer <BRIDGE_TOKEN>）
+   │  不要求公网 IP、不开放入站端口、不改系统代理
+电脑桌面桥（Node.js，bridge/src/）
+   ├── AntigravityAdapter ──► 本机 language server（Connect HTTP+JSON，127.0.0.1:<hubPort>）
+   ├── CodexAdapter       ──► 本机 codex app-server（JSON-RPC WS，默认 ws://127.0.0.1:14567）+ rollout JSONL
+   └── ClaudeAdapter      ──► Claude-3p 会话记录 + ~/.claude/projects/*.jsonl + 内置 claude.exe stream-json
+```
+
+## 2. 鉴权与安全模型
+
+- **手机端登录**：
+  - 手动输入访问口令，或打开 `npm run pair -- --url https://<host>` 生成的配对链接（`/?pair=<hmac>`）。
+  - 登录成功后前端立即用 `history.replaceState` 清除地址栏中的 `pair` 参数，Worker 签发 365 天有效的 `HttpOnly; Secure; SameSite=Lax` HMAC-SHA256 会话 Cookie（本地 HTTP 下不带 `Secure`）。
+  - 登录失败按 IP 在 Durable Object 内限速（15 分钟 12 次后 429）。
+  - `npm run set-passcode` 轮换 `SESSION_SECRET`（并默认重新生成口令），所有历史 Cookie 与旧配对链接立即失效。
+- **桌面桥鉴权**：独立高熵 `BRIDGE_TOKEN`，仅保存在未追踪的 `.dev.vars`、Cloudflare Worker Secrets 与 `bridge/.env`；Worker 用常量时间比较校验 `Authorization: Bearer`。
+- **参数白名单与边界**：
+  - Worker 校验 `agent` 枚举、`sessionId` 前缀格式（`^(antigravity|claude|codex):[^\s/\\]{1,180}$`）、上传/媒体/R2 key 的格式与大小上限。
+  - 桌面桥的媒体与文件读取限制在白名单目录/可信项目路径内；`.env`、`.dev.vars`、SSH key、浏览器/Agent 凭据文件等敏感路径被拒绝预览；不暴露任意 shell 执行接口。
+  - 日志避免打印消息正文、Cookie 或完整密钥。
+- **Web Push 已禁用**：系统通知推送关闭；`/api/push/vapid-public-key`、`/api/push/subscribe` 返回 410，`/api/push/test` 禁用；提醒走应用内可点击胶囊（`alert_event`）。`worker/src/web-push.ts` 与 `push_subs_v1` 为遗留死代码。
+- **自定义域名**：`wrangler.jsonc` 省略 `routes`，由 Cloudflare 控制台绑定，避免部署时覆盖其他路由。
+
+## 3. PWA 规范
+
+- `web/public/manifest.webmanifest`：显式 `id`、`start_url`、`scope`、`display: standalone`，拆分为 `any` 与 `maskable` 两套 `192x192` / `512x512` PNG 图标，另有 `apple-touch-icon.png` 与 PNG favicon。
+- `web/public/sw.js`（当前缓存版本 `multiagent-mobile-v56`）：`DOMContentLoaded` 立即注册；**永不缓存 `/api/*`**；导航请求网络优先（失败回退缓存壳）；静态资源 stale-while-revalidate；构建时由 `vite.config.ts` 注入 hashed JS/CSS 预缓存；`activate` 清理旧缓存；`push` 事件吞掉遗留推送并退订；新 SW 接管触发的 reload 仅在页面不可见且无写请求时执行。
+- 前端零外部 CDN 与境外字体依赖，全部系统字体栈与本地内联 SVG / PNG。
+
+## 4. 文件与媒体通道
+
+- 小文件/图片走二进制 WebSocket 帧或 RPC；手机上传、文件下载（>600 KB）、大视频快传走可选 R2 中转（`TEMP_UPLOADS`）。
+- 未绑定 R2 时：上传自动回退到桥的 WebSocket 分片通道；下载 ≤600 KB 走内联 base64，超过 600 KB 会明确报错需要 R2。因此完整文件体验建议启用 R2。
+- 文件预览支持图片/文本/PDF/Office/Excel 等，限制可信路径并拒绝敏感文件；部分 Office 精确预览/PDF 渲染依赖本机 Python（Windows 上还可能用 Office COM），不可用时回退到基础预览或明确报错。
