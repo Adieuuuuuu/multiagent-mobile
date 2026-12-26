@@ -4,6 +4,7 @@ import type { ExecutionStep, StepDetailResult } from '@shared/protocol';
 import { BottomSheet } from './BottomSheet';
 import { HorizontalMediaStrip } from './HorizontalMediaStrip';
 import { ImageLightbox, type LightboxImage } from './ImageLightbox';
+import { MediaThumbImg } from './MediaThumbImg';
 import {
   DotsMatrixSpinner,
   IconCheck,
@@ -305,6 +306,7 @@ export function TurnActivitySheet({
     setStepLightbox({
       gallery: all.map((e) => ({
         dataUrl: e.fullSrc,
+        thumbUrl: e.thumbSrc,
         name: e.name,
         mimeType: e.mimeType,
         sizeBytes: e.sizeBytes,
@@ -489,7 +491,7 @@ export function TurnActivitySheet({
                         aria-label={`${entry.name || '图片'}，第 ${imgIdx + 1}/${stepImages.length} 张`}
                         onClick={() => openStepImage(entry.stepId, entry.attIdx)}
                       >
-                        <img src={entry.thumbSrc} alt={entry.name || 'tool image'} loading="lazy" decoding="async" />
+                        <MediaThumbImg src={entry.thumbSrc} alt={entry.name || 'tool image'} />
                         {stepImages.length > 1 && (
                           <span className="thumb-index-badge">
                             {imgIdx + 1}/{stepImages.length}

@@ -33,12 +33,24 @@ console.error = (...args: unknown[]) => {
   appendBridgeLog('ERR', args);
 };
 
+let expectedExit = false;
+
 // Keep desktop bridge alive across transient socket/adapter errors and log full stacks for diagnostics
 process.on('uncaughtException', (err) => {
   console.error('[bridge] uncaughtException (kept alive):', err);
 });
 process.on('unhandledRejection', (reason) => {
   console.error('[bridge] unhandledRejection (kept alive):', reason);
+});
+process.on('beforeExit', (code) => {
+  if (!expectedExit) {
+    appendBridgeLog('WARN', [`[bridge] beforeExit (event loop drained unexpectedly) code=${code}`]);
+  }
+});
+process.on('exit', (code) => {
+  if (!expectedExit) {
+    appendBridgeLog('ERR', [`[bridge] unexpected process exit code=${code}`]);
+  }
 });
 
 async function main() {
@@ -70,9 +82,11 @@ async function main() {
     }
     const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
     if (reqUrl.pathname === '/health' && req.method === 'GET') {
-      // Include both the actual bridge process pid and the tsx launcher pid recorded in .bridge.pid so
+      // Include both the actual bridge process pid and the launcher pid recorded in .bridge.pid so
       // bridge-ctl can verify health corresponds to the PID file instead of trusting arbitrary pids.
-      const body = JSON.stringify({ ok: true, pid: process.pid, launcherPid: process.ppid, ...client.getStatus() });
+      const envLauncher = Number(process.env.BRIDGE_LAUNCHER_PID);
+      const launcherPid = Number.isInteger(envLauncher) && envLauncher > 0 ? envLauncher : process.ppid;
+      const body = JSON.stringify({ ok: true, pid: process.pid, launcherPid, ...client.getStatus() });
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(body);
       return;
@@ -130,6 +144,7 @@ async function main() {
     console.log(`[bridge] shutting down (${sig}${force ? ', force' : ''})...`);
     server.close();
     await client.stop();
+    expectedExit = true;
     process.exit(0);
   };
   requestGracefulShutdown = (force) => shutdown('http', force);

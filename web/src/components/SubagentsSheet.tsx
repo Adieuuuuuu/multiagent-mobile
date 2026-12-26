@@ -3,6 +3,7 @@ import { formatExactTime, isVisibleActivityStep, summarizeActivitySteps } from '
 import type { ChatMessage, ExecutionStep, SessionDetail, SubagentItem } from '@shared/protocol';
 import { api } from '../api';
 import { BottomSheet } from './BottomSheet';
+import { MediaThumbImg } from './MediaThumbImg';
 import {
   DotsMatrixSpinner,
   IconBack,
@@ -479,7 +480,7 @@ export function SubagentDetailOverlay({
                     <div className="composer-attachments-strip msg-attachments-strip" style={{ marginBottom: promptText ? 6 : 0 }}>
                       {promptImages.map((att, idx) => (
                         <div key={idx} className="composer-thumb msg-attachments-thumb">
-                          <img src={att.thumbUrl || att.dataUrl || att.fullUrl} alt={att.name || 'image'} loading="lazy" />
+                          <MediaThumbImg src={att.thumbUrl || att.dataUrl || att.fullUrl!} alt={att.name || 'image'} />
                           {promptImages.length > 1 && (
                             <span className="thumb-index-badge">
                               {idx + 1}/{promptImages.length}

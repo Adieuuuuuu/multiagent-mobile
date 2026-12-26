@@ -101,6 +101,7 @@ export class RelayHub {
   private bridgeSupportsMultiSubscribe = false;
   private clients = new Map<WebSocket, ClientMeta>();
   private pending = new Map<string, PendingBridgeRpc>();
+  private inflightMedia = new Map<string, Promise<{ bytes: Uint8Array; mimeType: string; name: string }>>();
   private snapshot: HostSnapshot | null = null;
   private cachedAt: number | null = null;
   private stateSeq = 0;
@@ -996,15 +997,24 @@ export class RelayHub {
     if (url.pathname === '/media' && request.method === 'GET') {
       const mediaId = url.searchParams.get('id') || '';
       const thumb = url.searchParams.get('thumb') === '1';
+      const preferWebp = url.searchParams.get('webp') === '1';
       if (!/^m_[0-9a-f]{12,24}$/i.test(mediaId)) {
         return Response.json({ error: 'Invalid mediaId' }, { status: 400 });
       }
       try {
-        const media = await this.callBridge<{ bytes: Uint8Array; mimeType: string; name: string }>(
-          'get_media',
-          { mediaId, thumb },
-          20000
-        );
+        const key = `${mediaId}:${thumb ? 1 : 0}:${preferWebp ? 1 : 0}`;
+        let inflight = this.inflightMedia.get(key);
+        if (!inflight) {
+          inflight = this.callBridge<{ bytes: Uint8Array; mimeType: string; name: string }>(
+            'get_media',
+            { mediaId, thumb, preferWebp },
+            20000
+          ).finally(() => {
+            if (this.inflightMedia.get(key) === inflight) this.inflightMedia.delete(key);
+          });
+          this.inflightMedia.set(key, inflight);
+        }
+        const media = await inflight;
         return new Response(
           media.bytes.buffer.slice(media.bytes.byteOffset, media.bytes.byteOffset + media.bytes.byteLength) as ArrayBuffer,
           {

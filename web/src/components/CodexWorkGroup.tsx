@@ -16,6 +16,7 @@ import {
   IconTerminal,
 } from './BrandIcons';
 import { HorizontalMediaStrip } from './HorizontalMediaStrip';
+import { MediaThumbImg } from './MediaThumbImg';
 
 interface CodexWorkGroupProps {
   msgId: string;
@@ -105,11 +106,9 @@ export function CodexWorkGroup({
                   aria-label={entry.name || `Viewed image ${idx + 1}`}
                   onClick={() => onOpenImage?.(entry.stepId, entry.attIdx)}
                 >
-                  <img
+                  <MediaThumbImg
                     src={entry.thumbSrc}
                     alt={entry.name || 'viewed image'}
-                    loading="lazy"
-                    decoding="async"
                   />
                   {entries.length > 1 && (
                     <span className="thumb-index-badge">

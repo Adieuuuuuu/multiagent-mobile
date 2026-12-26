@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -68,6 +68,7 @@ const OFFICE_CONVERTIBLE_EXTS = new Set([
 
 // Serialize Windows Office COM conversions (concurrency = 1) so PowerPoint/Word/Excel COM servers never collide.
 let officeConvertChain: Promise<unknown> = Promise.resolve();
+const inflightOfficePdfs = new Map<string, Promise<string>>();
 function withOfficeConvertSlot<T>(fn: () => Promise<T>): Promise<T> {
   const next = officeConvertChain.then(fn, fn);
   officeConvertChain = next.then(
@@ -76,6 +77,230 @@ function withOfficeConvertSlot<T>(fn: () => Promise<T>): Promise<T> {
   );
   return next;
 }
+
+const PDF_WORKER_IDLE_MS = 5 * 60 * 1000;
+const PDF_WORKER_JOB_TIMEOUT_MS = 18_000;
+const PYTHON_PDF_RENDER_LOOP = [
+  'import json, os, sys',
+  'try:',
+  '    import pymupdf',
+  'except ImportError:',
+  '    import fitz as pymupdf',
+  'try:',
+  '    from PIL import Image, features as pil_features',
+  '    HAS_WEBP = bool(pil_features.check("webp"))',
+  'except Exception:',
+  '    Image = None',
+  '    HAS_WEBP = False',
+  'for raw in sys.stdin:',
+  '    line = raw.strip()',
+  '    if not line:',
+  '        continue',
+  '    req_id = None',
+  '    try:',
+  '        req = json.loads(line)',
+  '        req_id = req.get("id")',
+  '        src, out_dir, h, want = req["src"], req["outDir"], req["hash"], req["pages"]',
+  '        rendered = []',
+  '        with pymupdf.open(src) as doc:',
+  '            total = len(doc)',
+  '            for pno in want:',
+  '                if pno < 1 or pno > total:',
+  '                    continue',
+  '                ext = "webp" if (HAS_WEBP and Image is not None) else "jpg"',
+  '                out_path = os.path.join(out_dir, f"pdf3_{h}_p{pno}.{ext}")',
+  '                page = doc[pno - 1]',
+  '                rect = page.rect',
+  '                scale = min(3.0, max(1.0, 1080.0 / max(1.0, rect.width)))',
+  '                if max(rect.width, rect.height) * scale > 2160.0:',
+  '                    scale = max(1.0, 2160.0 / max(1.0, max(rect.width, rect.height)))',
+  '                if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:',
+  '                    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)',
+  '                    tmp_path = out_path + ".tmp." + str(os.getpid())',
+  '                    try:',
+  '                        if ext == "webp":',
+  '                            im = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)',
+  '                            im.save(tmp_path, "WEBP", quality=76, method=4)',
+  '                        else:',
+  '                            pix.save(tmp_path, jpg_quality=74)',
+  '                        os.replace(tmp_path, out_path)',
+  '                    finally:',
+  '                        if os.path.exists(tmp_path):',
+  '                            try:',
+  '                                os.unlink(tmp_path)',
+  '                            except OSError:',
+  '                                pass',
+  '                    w, ht = pix.width, pix.height',
+  '                else:',
+  '                    w, ht = int(round(rect.width * scale)), int(round(rect.height * scale))',
+  '                rendered.append({"page": pno, "outPath": out_path, "width": w, "height": ht})',
+  '        sys.stdout.write(json.dumps({"id": req_id, "ok": True, "pageCount": total, "pages": rendered}, ensure_ascii=False) + "\\n")',
+  '        sys.stdout.flush()',
+  '    except Exception as e:',
+  '        sys.stdout.write(json.dumps({"id": req_id, "ok": False, "err": str(e)[:240]}, ensure_ascii=False) + "\\n")',
+  '        sys.stdout.flush()',
+].join('\n');
+
+interface PdfRenderJobResult {
+  pageCount: number;
+  pages: Array<{ page: number; outPath: string; width: number; height: number }>;
+}
+
+/** Single warm PyMuPDF + Pillow worker so PDF/Word/PPT page turns don't pay ~300ms Python+PyMuPDF import each time. */
+class PersistentPdfWorker {
+  private proc: ChildProcess | null = null;
+  private buffer = '';
+  private busy = false;
+  private currentReqId: number | null = null;
+  private currentResolve: ((res: PdfRenderJobResult | null) => void) | null = null;
+  private jobTimer: NodeJS.Timeout | null = null;
+  private idleTimer: NodeJS.Timeout | null = null;
+  private nextReqId = 1;
+  private queue: Array<{
+    src: string;
+    outDir: string;
+    hash: string;
+    pages: number[];
+    resolve: (res: PdfRenderJobResult | null) => void;
+  }> = [];
+
+  run(src: string, outDir: string, hash: string, pages: number[]): Promise<PdfRenderJobResult | null> {
+    return new Promise((resolve) => {
+      this.queue.push({ src, outDir, hash, pages, resolve });
+      this.pump();
+    });
+  }
+
+  private resetProc(): void {
+    if (this.jobTimer) {
+      clearTimeout(this.jobTimer);
+      this.jobTimer = null;
+    }
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    const p = this.proc;
+    this.proc = null;
+    this.buffer = '';
+    this.busy = false;
+    const resolve = this.currentResolve;
+    this.currentResolve = null;
+    this.currentReqId = null;
+    try {
+      p?.kill();
+    } catch {}
+    resolve?.(null);
+    this.pump();
+  }
+
+  private armIdle(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      if (!this.busy) this.resetProc();
+    }, PDF_WORKER_IDLE_MS);
+    this.idleTimer.unref?.();
+  }
+
+  private ensureProc(): ChildProcess | null {
+    if (this.proc && !this.proc.killed) return this.proc;
+    try {
+      const proc = spawn('python', ['-X', 'utf8', '-u', '-c', PYTHON_PDF_RENDER_LOOP], {
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      });
+      this.proc = proc;
+      this.buffer = '';
+      proc.stdout?.setEncoding('utf8');
+      proc.stdout?.on('data', (chunk: string) => {
+        if (this.proc !== proc) return;
+        this.buffer += chunk;
+        let nl = this.buffer.indexOf('\n');
+        while (nl >= 0) {
+          const line = this.buffer.slice(0, nl).trim();
+          this.buffer = this.buffer.slice(nl + 1);
+          nl = this.buffer.indexOf('\n');
+          if (!line) continue;
+          let parsed: { id?: number; ok?: boolean; pageCount?: number; pages?: PdfRenderJobResult['pages'] } | null = null;
+          try {
+            parsed = JSON.parse(line) as { id?: number; ok?: boolean; pageCount?: number; pages?: PdfRenderJobResult['pages'] };
+          } catch {
+            continue;
+          }
+          if (parsed && this.currentReqId !== null && parsed.id === this.currentReqId) {
+            if (this.jobTimer) {
+              clearTimeout(this.jobTimer);
+              this.jobTimer = null;
+            }
+            const done = this.currentResolve;
+            this.currentResolve = null;
+            this.currentReqId = null;
+            this.busy = false;
+            this.armIdle();
+            done?.(
+              parsed.ok && typeof parsed.pageCount === 'number' && Array.isArray(parsed.pages)
+                ? { pageCount: parsed.pageCount, pages: parsed.pages }
+                : null
+            );
+            this.pump();
+          }
+        }
+      });
+      const onDead = () => {
+        if (this.proc === proc) this.resetProc();
+      };
+      proc.on('error', onDead);
+      proc.on('exit', onDead);
+      proc.stdin?.on('error', onDead);
+      this.armIdle();
+      return proc;
+    } catch {
+      this.proc = null;
+      return null;
+    }
+  }
+
+  private pump(): void {
+    if (this.busy || this.queue.length === 0) return;
+    const job = this.queue.shift()!;
+    const proc = this.ensureProc();
+    if (!proc) {
+      job.resolve(null);
+      this.pump();
+      return;
+    }
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    const reqId = this.nextReqId++;
+    this.busy = true;
+    this.currentReqId = reqId;
+    this.currentResolve = job.resolve;
+    this.jobTimer = setTimeout(() => this.resetProc(), PDF_WORKER_JOB_TIMEOUT_MS);
+    this.jobTimer.unref?.();
+    try {
+      proc.stdin?.write(
+        `${JSON.stringify({ id: reqId, src: job.src, outDir: job.outDir, hash: job.hash, pages: job.pages })}\n`
+      );
+    } catch {
+      this.resetProc();
+    }
+  }
+
+  dispose(): void {
+    for (const j of this.queue.splice(0)) j.resolve(null);
+    this.resetProc();
+  }
+}
+
+const pdfWorker = new PersistentPdfWorker();
+export function disposePdfRenderWorker(): void {
+  pdfWorker.dispose();
+}
+process.once('exit', () => {
+  pdfWorker.dispose();
+});
 
 const previewCache = new Map<string, { mtimeMs: number; size: number; result: FilePreviewResult }>();
 const MAX_PREVIEW_CACHE = 40;
@@ -907,6 +1132,34 @@ async function extractPptxSlides(filePath: string): Promise<FilePreviewSlideData
   return JSON.parse(stdout.trim()) as FilePreviewSlideData[];
 }
 
+interface PdfDiskMeta {
+  pageCount: number;
+  pages: Record<string, { file: string; width: number; height: number }>;
+}
+
+function readPdfDiskMeta(metaPath: string): PdfDiskMeta | null {
+  try {
+    if (!fs.existsSync(metaPath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as PdfDiskMeta;
+    if (typeof parsed?.pageCount === 'number' && parsed.pageCount > 0 && parsed.pages && typeof parsed.pages === 'object') {
+      return parsed;
+    }
+  } catch {}
+  return null;
+}
+
+function writePdfDiskMeta(metaPath: string, meta: PdfDiskMeta): void {
+  const tmp = `${metaPath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(meta), 'utf8');
+    fs.renameSync(tmp, metaPath);
+  } catch {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {}
+  }
+}
+
 async function renderPdfPagesPython(
   filePath: string,
   pageNumbers: number[]
@@ -919,66 +1172,127 @@ async function renderPdfPagesPython(
     .slice(0, 16);
   fs.mkdirSync(PDF_CACHE_DIR, { recursive: true });
 
-  const script = [
-    'import json, os, sys',
-    'try:',
-    '    import pymupdf',
-    'except ImportError:',
-    '    import fitz as pymupdf',
-    'src, out_dir, h, pages_json = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]',
-    'want = json.loads(pages_json)',
-    'doc = pymupdf.open(src)',
-    'total = len(doc)',
-    'rendered = []',
-    'for pno in want:',
-    '    if pno < 1 or pno > total:',
-    '        continue',
-    '    out_path = os.path.join(out_dir, f"pdf2_{h}_p{pno}.jpg")',
-    '    page = doc[pno - 1]',
-    '    rect = page.rect',
-    '    scale = min(3.0, max(1.0, 1080.0 / max(1.0, rect.width)))',
-    '    if max(rect.width, rect.height) * scale > 2160.0:',
-    '        scale = max(1.0, 2160.0 / max(1.0, max(rect.width, rect.height)))',
-    '    if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:',
-    '        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)',
-    '        tmp_path = out_path[:-4] + ".tmp." + str(os.getpid()) + ".jpg"',
-    '        try:',
-    '            pix.save(tmp_path, jpg_quality=74)',
-    '            os.replace(tmp_path, out_path)',
-    '        finally:',
-    '            if os.path.exists(tmp_path):',
-    '                try:',
-    '                    os.unlink(tmp_path)',
-    '                except OSError:',
-    '                    pass',
-    '        w, ht = pix.width, pix.height',
-    '    else:',
-    '        w, ht = int(rect.width * scale), int(rect.height * scale)',
-    '    rendered.append({"page": pno, "outPath": out_path, "width": w, "height": ht})',
-    'doc.close()',
-    'print(json.dumps({"pageCount": total, "pages": rendered}, ensure_ascii=False))',
-  ].join('\n');
-
-  const { stdout } = await execFileAsync(
-    'python',
-    ['-X', 'utf8', '-c', script, filePath, PDF_CACHE_DIR, hash, JSON.stringify(pageNumbers)],
-    {
-      windowsHide: true,
-      timeout: 18_000,
-      maxBuffer: 4 * 1024 * 1024,
+  // Zero-Python fast path: if disk sidecar meta + every requested rendered page exist on disk, return in < 2ms.
+  const metaPath = path.join(PDF_CACHE_DIR, `pdf3_meta_${hash}.json`);
+  const existingMeta = readPdfDiskMeta(metaPath);
+  if (existingMeta) {
+    const inRange = pageNumbers.filter((p) => p >= 1 && p <= existingMeta.pageCount);
+    const cachedPages: Array<{ page: number; outPath: string; width: number; height: number }> = [];
+    let allHit = true;
+    for (const pno of inRange) {
+      const rec = existingMeta.pages[String(pno)];
+      if (!rec?.file) {
+        allHit = false;
+        break;
+      }
+      const fullPath = path.join(PDF_CACHE_DIR, rec.file);
+      try {
+        if (!fs.existsSync(fullPath) || fs.statSync(fullPath).size <= 0) {
+          allHit = false;
+          break;
+        }
+      } catch {
+        allHit = false;
+        break;
+      }
+      cachedPages.push({ page: pno, outPath: fullPath, width: rec.width, height: rec.height });
     }
-  );
-  const jsonLine = stdout
-    .trim()
-    .split(/\r?\n/)
-    .reverse()
-    .find((l) => l.trim().startsWith('{'));
-  if (!jsonLine) throw new Error('PDF 渲染输出解析失败');
-  return JSON.parse(jsonLine) as {
-    pageCount: number;
-    pages: Array<{ page: number; outPath: string; width: number; height: number }>;
-    textSnippet?: string;
+    if (allHit) {
+      return { pageCount: existingMeta.pageCount, pages: cachedPages };
+    }
+  }
+
+  // Fast path 2: warm persistent PyMuPDF + Pillow WebP worker (~15-80ms, no Python/PyMuPDF startup overhead).
+  let result = await pdfWorker.run(filePath, PDF_CACHE_DIR, hash, pageNumbers);
+
+  if (!result) {
+    // One-shot fallback if the persistent worker couldn't start or errored.
+    const script = [
+      'import json, os, sys',
+      'try:',
+      '    import pymupdf',
+      'except ImportError:',
+      '    import fitz as pymupdf',
+      'try:',
+      '    from PIL import Image, features as pil_features',
+      '    HAS_WEBP = bool(pil_features.check("webp"))',
+      'except Exception:',
+      '    Image = None',
+      '    HAS_WEBP = False',
+      'src, out_dir, h, pages_json = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]',
+      'want = json.loads(pages_json)',
+      'doc = pymupdf.open(src)',
+      'total = len(doc)',
+      'rendered = []',
+      'for pno in want:',
+      '    if pno < 1 or pno > total:',
+      '        continue',
+      '    ext = "webp" if (HAS_WEBP and Image is not None) else "jpg"',
+      '    out_path = os.path.join(out_dir, f"pdf3_{h}_p{pno}.{ext}")',
+      '    page = doc[pno - 1]',
+      '    rect = page.rect',
+      '    scale = min(3.0, max(1.0, 1080.0 / max(1.0, rect.width)))',
+      '    if max(rect.width, rect.height) * scale > 2160.0:',
+      '        scale = max(1.0, 2160.0 / max(1.0, max(rect.width, rect.height)))',
+      '    if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:',
+      '        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)',
+      '        tmp_path = out_path + ".tmp." + str(os.getpid())',
+      '        try:',
+      '            if ext == "webp":',
+      '                im = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)',
+      '                im.save(tmp_path, "WEBP", quality=76, method=4)',
+      '            else:',
+      '                pix.save(tmp_path, jpg_quality=74)',
+      '            os.replace(tmp_path, out_path)',
+      '        finally:',
+      '            if os.path.exists(tmp_path):',
+      '                try:',
+      '                    os.unlink(tmp_path)',
+      '                except OSError:',
+      '                    pass',
+      '        w, ht = pix.width, pix.height',
+      '    else:',
+      '        w, ht = int(round(rect.width * scale)), int(round(rect.height * scale))',
+      '    rendered.append({"page": pno, "outPath": out_path, "width": w, "height": ht})',
+      'doc.close()',
+      'print(json.dumps({"pageCount": total, "pages": rendered}, ensure_ascii=False))',
+    ].join('\n');
+
+    const { stdout } = await execFileAsync(
+      'python',
+      ['-X', 'utf8', '-c', script, filePath, PDF_CACHE_DIR, hash, JSON.stringify(pageNumbers)],
+      {
+        windowsHide: true,
+        timeout: 18_000,
+        maxBuffer: 4 * 1024 * 1024,
+      }
+    );
+    const jsonLine = stdout
+      .trim()
+      .split(/\r?\n/)
+      .reverse()
+      .find((l) => l.trim().startsWith('{'));
+    if (!jsonLine) throw new Error('PDF 渲染输出解析失败');
+    result = JSON.parse(jsonLine) as PdfRenderJobResult;
+  }
+
+  // Re-read disk metadata synchronously right before merging so concurrent background pre-renders
+  // and user scroll batches never overwrite each other's rendered pages.
+  const latestMeta = readPdfDiskMeta(metaPath);
+  const nextMeta: PdfDiskMeta = {
+    pageCount: result.pageCount,
+    pages: { ...(latestMeta?.pages || existingMeta?.pages || {}) },
   };
+  for (const p of result.pages) {
+    nextMeta.pages[String(p.page)] = {
+      file: path.basename(p.outPath),
+      width: p.width,
+      height: p.height,
+    };
+  }
+  writePdfDiskMeta(metaPath, nextMeta);
+
+  return result;
 }
 
 /**
@@ -1005,7 +1319,10 @@ async function ensureOfficePdf(resolvedPath: string): Promise<string> {
     } catch {}
   }
 
-  return withOfficeConvertSlot(async () => {
+  const inflight = inflightOfficePdfs.get(hash);
+  if (inflight) return inflight;
+
+  const task = withOfficeConvertSlot(async () => {
     if (fs.existsSync(outPdf)) {
       try {
         if (fs.statSync(outPdf).size > 0) return outPdf;
@@ -1225,7 +1542,44 @@ async function ensureOfficePdf(resolvedPath: string): Promise<string> {
       throw new Error('Office 转 PDF 失败');
     }
     return outPdf;
+  }).finally(() => {
+    if (inflightOfficePdfs.get(hash) === task) inflightOfficePdfs.delete(hash);
   });
+  inflightOfficePdfs.set(hash, task);
+  return task;
+}
+
+function registerRenderedPages(
+  pages: Array<{ page: number; outPath: string; width: number; height: number }>,
+  displayName: string
+): FilePreviewPdfPage[] {
+  const out: FilePreviewPdfPage[] = [];
+  for (const p of pages) {
+    const ext = path.extname(p.outPath).toLowerCase();
+    const mime = ext === '.webp' ? 'image/webp' : 'image/jpeg';
+    const reg = mediaStore.registerPreviewImage(p.outPath, mime, `${displayName}-p${p.page}${ext || '.webp'}`);
+    if (reg) {
+      out.push({
+        page: p.page,
+        mediaId: reg.mediaId,
+        thumbUrl: reg.thumbUrl,
+        fullUrl: reg.fullUrl,
+        width: p.width,
+        height: p.height,
+      });
+    }
+  }
+  return out;
+}
+
+function warmNextPdfPagesInBackground(pdfPath: string, totalPages: number): void {
+  if (totalPages <= 2) return;
+  const next = [3, 4].filter((n) => n <= totalPages);
+  if (next.length === 0) return;
+  // Pre-render pages 3-4 on disk after responding with pages 1-2 so scrolling down is instant.
+  setTimeout(() => {
+    void renderPdfPagesPython(pdfPath, next).catch(() => {});
+  }, 40).unref?.();
 }
 
 async function renderOfficePreviewPages(
@@ -1234,22 +1588,10 @@ async function renderOfficePreviewPages(
 ): Promise<{ pdfPageCount: number; pdfPages: FilePreviewPdfPage[]; pdfText?: string } | null> {
   try {
     const pdfPath = await ensureOfficePdf(resolvedPath);
-    const rendered = await renderPdfPagesPython(pdfPath, [1, 2, 3, 4]);
-    const pdfPages: FilePreviewPdfPage[] = [];
-    for (const p of rendered.pages) {
-      const reg = mediaStore.registerPreviewImage(p.outPath, 'image/jpeg', `${displayName}-p${p.page}.jpg`);
-      if (reg) {
-        pdfPages.push({
-          page: p.page,
-          mediaId: reg.mediaId,
-          thumbUrl: reg.thumbUrl,
-          fullUrl: reg.fullUrl,
-          width: p.width,
-          height: p.height,
-        });
-      }
-    }
+    const rendered = await renderPdfPagesPython(pdfPath, [1, 2]);
+    const pdfPages = registerRenderedPages(rendered.pages, displayName);
     if (pdfPages.length === 0) return null;
+    warmNextPdfPagesInBackground(pdfPath, rendered.pageCount);
     return {
       pdfPageCount: rendered.pageCount,
       pdfPages,
@@ -1270,7 +1612,11 @@ export async function previewDesktopFile(params: {
   const cacheKey = resolvedPath.toLowerCase();
   const cached = previewCache.get(cacheKey);
   if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-    return cached.result;
+    const mediaStillValid =
+      (!cached.result.imageMedia || mediaStore.hasMedia(cached.result.imageMedia.mediaId)) &&
+      (!cached.result.pdfPages || cached.result.pdfPages.every((p) => mediaStore.hasMedia(p.mediaId)));
+    if (mediaStillValid) return cached.result;
+    previewCache.delete(cacheKey);
   }
 
   const name = path.basename(resolvedPath);
@@ -1417,21 +1763,9 @@ export async function previewDesktopFile(params: {
     }
   } else if (ext === '.pdf') {
     try {
-      const rendered = await renderPdfPagesPython(resolvedPath, [1, 2, 3, 4]);
-      const pdfPages: FilePreviewPdfPage[] = [];
-      for (const p of rendered.pages) {
-        const reg = mediaStore.registerPreviewImage(p.outPath, 'image/jpeg', `${name}-p${p.page}.jpg`);
-        if (reg) {
-          pdfPages.push({
-            page: p.page,
-            mediaId: reg.mediaId,
-            thumbUrl: reg.thumbUrl,
-            fullUrl: reg.fullUrl,
-            width: p.width,
-            height: p.height,
-          });
-        }
-      }
+      const rendered = await renderPdfPagesPython(resolvedPath, [1, 2]);
+      const pdfPages = registerRenderedPages(rendered.pages, name);
+      warmNextPdfPagesInBackground(resolvedPath, rendered.pageCount);
       result = {
         ...baseMeta,
         kind: 'pdf',
@@ -1532,21 +1866,7 @@ export async function renderDesktopPdfPages(params: {
   const pdfPath = OFFICE_CONVERTIBLE_EXTS.has(ext) ? await ensureOfficePdf(resolvedPath) : resolvedPath;
   const rendered = await renderPdfPagesPython(pdfPath, cleanPages);
   const name = path.basename(resolvedPath);
-  const out: FilePreviewPdfPage[] = [];
-  for (const p of rendered.pages) {
-    const reg = mediaStore.registerPreviewImage(p.outPath, 'image/jpeg', `${name}-p${p.page}.jpg`);
-    if (reg) {
-      out.push({
-        page: p.page,
-        mediaId: reg.mediaId,
-        thumbUrl: reg.thumbUrl,
-        fullUrl: reg.fullUrl,
-        width: p.width,
-        height: p.height,
-      });
-    }
-  }
-  return out;
+  return registerRenderedPages(rendered.pages, name);
 }
 
 export async function renderDesktopPdfPage(params: {

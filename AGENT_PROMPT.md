@@ -129,7 +129,7 @@ npx wrangler secret list --name multiagent-mobile
 curl.exe -s https://<你的域名>/api/health          # 200，ok:true，service:"multiagent-mobile"
 curl.exe -s -o NUL -w "%{http_code}" https://<你的域名>/api/state   # 未登录应为 401
 curl.exe -s -o NUL -w "%{http_code}" https://<你的域名>/manifest.webmanifest   # 200
-curl.exe -s -o NUL -w "%{http_code}" https://<你的域名>/sw.js                  # 200，含 multiagent-mobile-v59
+curl.exe -s -o NUL -w "%{http_code}" https://<你的域名>/sw.js                  # 200，含 multiagent-mobile-v60
 ```
 
 （若你修改了前端构建或 SW 版本号，以实际构建结果为准。）

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -18,16 +18,256 @@ interface RegisteredMedia {
   isVideo?: boolean;
 }
 
-const MAX_REGISTERED_MEDIA = 1200;
+type ResizeFormat = 'webp' | 'jpeg';
+type ResizePriority = 'high' | 'normal';
+
+interface ResizeJob {
+  inputPath: string;
+  outPath: string;
+  tmpOut: string;
+  maxEdge: number;
+  quality: number;
+  format: ResizeFormat;
+  resolve: (ok: boolean) => void;
+}
+
+const MAX_REGISTERED_MEDIA = 4000;
 const MAX_INLINE_TOTAL_BYTES = 128 * 1024 * 1024; // hard cap on all resident inline base64 payloads
 const VIDEO_THUMB_FAILURE_TTL_MS = 10 * 60 * 1000;
 const MAX_FAILED_VIDEO_THUMBS = 200;
-const THUMB_DIRECT_PASS_BYTES = 55_000;
+const THUMB_DIRECT_PASS_BYTES = 12_000; // Only skip resize when already tiny (<= 12 KB)
+const FULL_WEBP_MIN_BYTES = 90_000; // Re-encode larger JPEGs to crisp WebP when smaller
+const FULL_PNG_WEBP_MIN_BYTES = 50_000; // Screenshots in PNG shrink 5-8x as WebP
 const MAX_FULL_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB safety bound
 const MAX_PREVIEW_IMAGE_BYTES = 25 * 1024 * 1024;
 const MAX_INLINE_IMAGE_BYTES = 25 * 1024 * 1024;
 const MAX_INLINE_BASE64_CHARS = Math.ceil((MAX_INLINE_IMAGE_BYTES * 4) / 3) + 1024;
+const WORKER_POOL_SIZE = 2;
+const WORKER_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
+const WORKER_JOB_TIMEOUT_MS = 8000;
 export const THUMB_CACHE_DIR = path.join(BRIDGE_CACHE_DIR, 'media-thumbs');
+
+const PYTHON_RESIZE_LOOP = [
+  'import json, os, sys',
+  'from PIL import Image, ImageOps',
+  'for raw in sys.stdin:',
+  '    line = raw.strip()',
+  '    if not line:',
+  '        continue',
+  '    req_id = None',
+  '    tmp = ""',
+  '    try:',
+  '        req = json.loads(line)',
+  '        req_id = req.get("id")',
+  '        src, dst, tmp = req["src"], req["dst"], req["tmp"]',
+  '        max_e, q, fmt = int(req["maxEdge"]), int(req["quality"]), str(req.get("fmt", "WEBP")).upper()',
+  '        with Image.open(src) as im:',
+  '            im = ImageOps.exif_transpose(im)',
+  '            if fmt == "WEBP":',
+  '                if im.mode not in ("RGB", "RGBA", "L"):',
+  '                    im = im.convert("RGB")',
+  '                im.thumbnail((max_e, max_e), Image.Resampling.LANCZOS)',
+  '                im.save(tmp, "WEBP", quality=q, method=4)',
+  '            else:',
+  '                if im.mode not in ("RGB", "L"):',
+  '                    im = im.convert("RGB")',
+  '                im.thumbnail((max_e, max_e), Image.Resampling.LANCZOS)',
+  '                im.save(tmp, "JPEG", quality=q, optimize=True)',
+  '        os.replace(tmp, dst)',
+  '        sys.stdout.write(json.dumps({"id": req_id, "ok": True}) + "\\n")',
+  '        sys.stdout.flush()',
+  '    except Exception as e:',
+  '        if tmp and os.path.exists(tmp):',
+  '            try:',
+  '                os.unlink(tmp)',
+  '            except OSError:',
+  '                pass',
+  '        sys.stdout.write(json.dumps({"id": req_id, "ok": False, "err": str(e)[:200]}) + "\\n")',
+  '        sys.stdout.flush()',
+].join('\n');
+
+interface PersistentPythonWorker {
+  proc: ChildProcess;
+  busy: boolean;
+  buffer: string;
+  currentReqId: number | null;
+  currentResolve: ((ok: boolean) => void) | null;
+  jobTimer: NodeJS.Timeout | null;
+  idleTimer: NodeJS.Timeout | null;
+}
+
+/**
+ * Long-lived Python/Pillow worker pool with 2-tier priority scheduling (full-res Lightbox / FileViewer
+ * images always preempt background chat thumbnail batches). Eliminates ~200-500ms Windows process
+ * startup + PIL import overhead per image, cutting typical resize latency to ~10-30ms.
+ */
+class PersistentImageWorkerPool {
+  private workers = new Set<PersistentPythonWorker>();
+  private highQueue: ResizeJob[] = [];
+  private normalQueue: ResizeJob[] = [];
+  private nextReqId = 1;
+  private disposed = false;
+
+  enqueue(job: Omit<ResizeJob, 'resolve'>, priority: ResizePriority): Promise<boolean> {
+    if (this.disposed) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const fullJob: ResizeJob = { ...job, resolve };
+      if (priority === 'high') this.highQueue.push(fullJob);
+      else this.normalQueue.push(fullJob);
+      this.pump();
+    });
+  }
+
+  private dequeue(): ResizeJob | undefined {
+    return this.highQueue.shift() || this.normalQueue.shift();
+  }
+
+  private killWorker(w: PersistentPythonWorker): void {
+    if (w.jobTimer) {
+      clearTimeout(w.jobTimer);
+      w.jobTimer = null;
+    }
+    if (w.idleTimer) {
+      clearTimeout(w.idleTimer);
+      w.idleTimer = null;
+    }
+    this.workers.delete(w);
+    const pendingResolve = w.currentResolve;
+    w.currentResolve = null;
+    w.currentReqId = null;
+    w.busy = false;
+    try {
+      w.proc.kill();
+    } catch {}
+    if (pendingResolve) pendingResolve(false);
+    this.pump();
+  }
+
+  private scheduleIdleKill(w: PersistentPythonWorker): void {
+    if (w.idleTimer) clearTimeout(w.idleTimer);
+    w.idleTimer = setTimeout(() => {
+      if (!w.busy) this.killWorker(w);
+    }, WORKER_IDLE_TIMEOUT_MS);
+    w.idleTimer.unref?.();
+  }
+
+  private spawnWorker(): PersistentPythonWorker | null {
+    try {
+      const proc = spawn('python', ['-X', 'utf8', '-u', '-c', PYTHON_RESIZE_LOOP], {
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      });
+      const worker: PersistentPythonWorker = {
+        proc,
+        busy: false,
+        buffer: '',
+        currentReqId: null,
+        currentResolve: null,
+        jobTimer: null,
+        idleTimer: null,
+      };
+      this.workers.add(worker);
+      proc.stdout?.setEncoding('utf8');
+      proc.stdout?.on('data', (chunk: string) => {
+        worker.buffer += chunk;
+        let nl = worker.buffer.indexOf('\n');
+        while (nl >= 0) {
+          const line = worker.buffer.slice(0, nl).trim();
+          worker.buffer = worker.buffer.slice(nl + 1);
+          nl = worker.buffer.indexOf('\n');
+          if (!line) continue;
+          let parsed: { id?: number; ok?: boolean } | null = null;
+          try {
+            parsed = JSON.parse(line) as { id?: number; ok?: boolean };
+          } catch {
+            continue;
+          }
+          if (parsed && worker.currentReqId !== null && parsed.id === worker.currentReqId) {
+            if (worker.jobTimer) {
+              clearTimeout(worker.jobTimer);
+              worker.jobTimer = null;
+            }
+            const done = worker.currentResolve;
+            worker.currentResolve = null;
+            worker.currentReqId = null;
+            worker.busy = false;
+            this.scheduleIdleKill(worker);
+            done?.(Boolean(parsed.ok));
+            this.pump();
+          }
+        }
+      });
+      const onDead = () => this.killWorker(worker);
+      proc.on('error', onDead);
+      proc.on('exit', onDead);
+      proc.stdin?.on('error', onDead);
+      this.scheduleIdleKill(worker);
+      return worker;
+    } catch {
+      return null;
+    }
+  }
+
+  private dispatch(worker: PersistentPythonWorker, job: ResizeJob): void {
+    if (worker.idleTimer) {
+      clearTimeout(worker.idleTimer);
+      worker.idleTimer = null;
+    }
+    const reqId = this.nextReqId++;
+    worker.busy = true;
+    worker.currentReqId = reqId;
+    worker.currentResolve = job.resolve;
+    worker.jobTimer = setTimeout(() => {
+      this.killWorker(worker);
+    }, WORKER_JOB_TIMEOUT_MS);
+    worker.jobTimer.unref?.();
+    const payload = JSON.stringify({
+      id: reqId,
+      src: job.inputPath,
+      dst: job.outPath,
+      tmp: job.tmpOut,
+      maxEdge: job.maxEdge,
+      quality: job.quality,
+      fmt: job.format === 'webp' ? 'WEBP' : 'JPEG',
+    });
+    try {
+      fs.mkdirSync(path.dirname(job.outPath), { recursive: true });
+      worker.proc.stdin?.write(`${payload}\n`);
+    } catch {
+      this.killWorker(worker);
+    }
+  }
+
+  private pump(): void {
+    if (this.disposed) return;
+    while (this.highQueue.length > 0 || this.normalQueue.length > 0) {
+      let idle: PersistentPythonWorker | undefined;
+      for (const w of this.workers) {
+        if (!w.busy) {
+          idle = w;
+          break;
+        }
+      }
+      if (!idle && this.workers.size < WORKER_POOL_SIZE) {
+        idle = this.spawnWorker() || undefined;
+      }
+      if (!idle) return;
+      const next = this.dequeue();
+      if (!next) return;
+      this.dispatch(idle, next);
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const q of [this.highQueue, this.normalQueue]) {
+      for (const job of q.splice(0)) job.resolve(false);
+    }
+    for (const w of Array.from(this.workers)) {
+      this.killWorker(w);
+    }
+  }
+}
 
 function getAllowedImageRoots(): string[] {
   const home = os.homedir();
@@ -74,30 +314,43 @@ function makeMediaId(seed: string): string {
   return `m_${crypto.createHash('sha256').update(seed).digest('hex').slice(0, 18)}`;
 }
 
+/** Canonical mediaId for any on-disk image so registerFile & registerPreviewImage share disk, edge & browser cache. */
+function makeCanonicalFileMediaId(resolvedPath: string, sizeBytes: number, mtimeMs: number): string {
+  return makeMediaId(`file:${resolvedPath.toLowerCase()}:${sizeBytes}:${Math.trunc(mtimeMs)}`);
+}
+
 class BridgeMediaStore {
   private entries = new Map<string, RegisteredMedia>();
   private inlineBytes = 0;
   private inflightThumbs = new Map<string, Promise<Buffer | null>>();
   private failedVideoThumbs = new Map<string, number>();
   private activeResizes = 0;
-  private resizeWaiters: Array<() => void> = [];
+  private highResizeWaiters: Array<() => void> = [];
+  private normalResizeWaiters: Array<() => void> = [];
+  private resizePool = new PersistentImageWorkerPool();
 
-  private acquireResizeSlot(): Promise<void> {
+  dispose(): void {
+    this.resizePool.dispose();
+  }
+
+  private acquireResizeSlot(priority: ResizePriority = 'normal'): Promise<void> {
     if (this.activeResizes < 4) {
       this.activeResizes++;
       return Promise.resolve();
     }
     return new Promise((resolve) => {
-      this.resizeWaiters.push(() => {
+      const waiter = () => {
         this.activeResizes++;
         resolve();
-      });
+      };
+      if (priority === 'high') this.highResizeWaiters.push(waiter);
+      else this.normalResizeWaiters.push(waiter);
     });
   }
 
   private releaseResizeSlot(): void {
     this.activeResizes = Math.max(0, this.activeResizes - 1);
-    const next = this.resizeWaiters.shift();
+    const next = this.highResizeWaiters.shift() || this.normalResizeWaiters.shift();
     if (next) next();
   }
 
@@ -150,16 +403,18 @@ class BridgeMediaStore {
       return null;
     }
     if (!isAllowedImagePath(resolved) || !fs.existsSync(resolved)) return null;
-    let sizeBytes: number | undefined;
+    let sizeBytes: number;
+    let mtimeMs: number;
     try {
       const st = fs.statSync(resolved);
       if (!st.isFile() || st.size <= 0 || st.size > MAX_PREVIEW_IMAGE_BYTES) return null;
       sizeBytes = st.size;
+      mtimeMs = st.mtimeMs;
     } catch {
       return null;
     }
     const mime = mimeType && mimeType.startsWith('image/') ? mimeType : mimeFromImagePath(resolved);
-    const id = makeMediaId(`file:${resolved.toLowerCase()}`);
+    const id = makeCanonicalFileMediaId(resolved, sizeBytes, mtimeMs);
     this.put({
       id,
       mimeType: mime,
@@ -233,16 +488,18 @@ class BridgeMediaStore {
       return null;
     }
     if (!fs.existsSync(resolved)) return null;
-    let sizeBytes: number | undefined;
+    let sizeBytes: number;
+    let mtimeMs: number;
     try {
       const st = fs.statSync(resolved);
       if (!st.isFile() || st.size <= 0 || st.size > MAX_PREVIEW_IMAGE_BYTES) return null;
       sizeBytes = st.size;
+      mtimeMs = st.mtimeMs;
     } catch {
       return null;
     }
     const mime = mimeType && mimeType.startsWith('image/') ? mimeType : mimeFromImagePath(resolved);
-    const id = makeMediaId(`preview:${resolved.toLowerCase()}:${sizeBytes}`);
+    const id = makeCanonicalFileMediaId(resolved, sizeBytes, mtimeMs);
     this.put({
       id,
       mimeType: mime,
@@ -292,24 +549,38 @@ class BridgeMediaStore {
     };
   }
 
-  private async resizeWithPython(inputPath: string, outPath: string, maxEdge: number, quality: number): Promise<Buffer | null> {
-    const tmpOut = `${outPath}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  private async resizeOneShotPython(
+    inputPath: string,
+    outPath: string,
+    tmpOut: string,
+    maxEdge: number,
+    quality: number,
+    format: ResizeFormat,
+    priority: ResizePriority
+  ): Promise<Buffer | null> {
+    const fmt = format === 'webp' ? 'WEBP' : 'JPEG';
     const script = [
       'import os, sys',
       'from PIL import Image, ImageOps',
-      'src, dst, tmp, max_e, q = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])',
+      'src, dst, tmp, max_e, q, fmt = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), sys.argv[6]',
       'im = Image.open(src)',
       'im = ImageOps.exif_transpose(im)',
-      'if im.mode not in ("RGB", "L"):',
-      '    im = im.convert("RGB")',
-      'im.thumbnail((max_e, max_e), Image.Resampling.LANCZOS)',
-      'im.save(tmp, "JPEG", quality=q, optimize=True)',
+      'if fmt == "WEBP":',
+      '    if im.mode not in ("RGB", "RGBA", "L"):',
+      '        im = im.convert("RGB")',
+      '    im.thumbnail((max_e, max_e), Image.Resampling.LANCZOS)',
+      '    im.save(tmp, "WEBP", quality=q, method=4)',
+      'else:',
+      '    if im.mode not in ("RGB", "L"):',
+      '        im = im.convert("RGB")',
+      '    im.thumbnail((max_e, max_e), Image.Resampling.LANCZOS)',
+      '    im.save(tmp, "JPEG", quality=q, optimize=True)',
       'os.replace(tmp, dst)',
     ].join('\n');
     try {
-      await this.acquireResizeSlot();
+      await this.acquireResizeSlot(priority);
       fs.mkdirSync(path.dirname(outPath), { recursive: true });
-      await execFileAsync('python', ['-c', script, inputPath, outPath, tmpOut, String(maxEdge), String(quality)], {
+      await execFileAsync('python', ['-c', script, inputPath, outPath, tmpOut, String(maxEdge), String(quality), fmt], {
         windowsHide: true,
         timeout: 6000,
       });
@@ -328,18 +599,50 @@ class BridgeMediaStore {
     return null;
   }
 
+  private async resizeWithPython(
+    inputPath: string,
+    outPath: string,
+    maxEdge: number,
+    quality: number,
+    format: ResizeFormat,
+    priority: ResizePriority
+  ): Promise<Buffer | null> {
+    const tmpOut = `${outPath}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+    try {
+      const ok = await this.resizePool.enqueue(
+        { inputPath, outPath, tmpOut, maxEdge, quality, format },
+        priority
+      );
+      if (ok && fs.existsSync(outPath)) {
+        const buf = fs.readFileSync(outPath);
+        if (buf.length > 0) return buf;
+      }
+    } catch {
+      // fall through to one-shot fallback
+    } finally {
+      try {
+        if (fs.existsSync(tmpOut)) fs.unlinkSync(tmpOut);
+      } catch {}
+    }
+    return this.resizeOneShotPython(inputPath, outPath, tmpOut, maxEdge, quality, format, priority);
+  }
+
   private async ensureVariant(
     id: string,
     srcPath: string | null,
     rawBuf: Buffer,
-    variant: 'thumb' | 'web'
+    variant: 'thumb' | 'web',
+    format: ResizeFormat,
+    priority: ResizePriority
   ): Promise<{ bytes: Buffer; mimeType: string } | null> {
-    const cacheKey = `${id}_${variant}`;
-    const cachePath = path.join(THUMB_CACHE_DIR, `${cacheKey}.jpg`);
+    const ext = format === 'webp' ? 'webp' : 'jpg';
+    const mimeType = format === 'webp' ? 'image/webp' : 'image/jpeg';
+    const cacheKey = `${id}_${variant}2_${format}`;
+    const cachePath = path.join(THUMB_CACHE_DIR, `${cacheKey}.${ext}`);
     if (fs.existsSync(cachePath)) {
       try {
         const cached = fs.readFileSync(cachePath);
-        if (cached.length > 0) return { bytes: cached, mimeType: 'image/jpeg' };
+        if (cached.length > 0) return { bytes: cached, mimeType };
       } catch {}
     }
 
@@ -355,9 +658,10 @@ class BridgeMediaStore {
             fs.writeFileSync(tempSrc, rawBuf);
             inputPath = tempSrc;
           }
-          const maxEdge = variant === 'thumb' ? 360 : 1920;
-          const quality = variant === 'thumb' ? 76 : 84;
-          return await this.resizeWithPython(inputPath, cachePath, maxEdge, quality);
+          // Thumbnails render at 66x66px CSS (~198px @3x): 240px WebP is ~2-4 KB (3-5x smaller than 360px JPEG).
+          const maxEdge = variant === 'thumb' ? 240 : 1920;
+          const quality = variant === 'thumb' ? (format === 'webp' ? 72 : 74) : format === 'webp' ? 82 : 84;
+          return await this.resizeWithPython(inputPath, cachePath, maxEdge, quality, format, priority);
         } finally {
           if (tempSrc) {
             try {
@@ -372,7 +676,7 @@ class BridgeMediaStore {
 
     const resized = await pending;
     if (resized && resized.length > 0) {
-      return { bytes: resized, mimeType: 'image/jpeg' };
+      return { bytes: resized, mimeType };
     }
     return null;
   }
@@ -407,7 +711,7 @@ class BridgeMediaStore {
     if (!pending) {
       pending = (async () => {
         try {
-          await this.acquireResizeSlot();
+          await this.acquireResizeSlot('normal');
           fs.mkdirSync(THUMB_CACHE_DIR, { recursive: true });
           const ffmpegBin = process.env.FFMPEG_PATH || 'ffmpeg';
           const tryFrame = async (seek: string): Promise<Buffer | null> => {
@@ -458,7 +762,8 @@ class BridgeMediaStore {
 
   async getMediaBytes(
     mediaId: string,
-    thumb: boolean
+    thumb: boolean,
+    preferWebp = false
   ): Promise<{ bytes: Buffer; mimeType: string; name: string }> {
     const entry = this.entries.get(mediaId);
     if (!entry) {
@@ -499,22 +804,81 @@ class BridgeMediaStore {
     }
 
     const name = entry.name || 'image.jpg';
+    const targetFormat: ResizeFormat = preferWebp ? 'webp' : 'jpeg';
+
     if (thumb) {
-      if (rawBytes.length <= THUMB_DIRECT_PASS_BYTES) {
+      if (rawBytes.length <= THUMB_DIRECT_PASS_BYTES && (preferWebp || entry.mimeType !== 'image/webp')) {
         return { bytes: rawBytes, mimeType: entry.mimeType, name };
       }
-      const thumbRes = await this.ensureVariant(entry.id, entry.filePath || null, rawBytes, 'thumb');
+      const thumbRes = await this.ensureVariant(
+        entry.id,
+        entry.filePath || null,
+        rawBytes,
+        'thumb',
+        targetFormat,
+        'normal'
+      );
       if (thumbRes) return { ...thumbRes, name };
     }
 
-    // For full-res lightbox: keep under ~850 KB WS binary frame cleanly via high-quality 1920px JPEG when huge (> 780 KB)
-    if (rawBytes.length > 780_000) {
-      const webRes = await this.ensureVariant(entry.id, entry.filePath || null, rawBytes, 'web');
-      if (webRes && webRes.bytes.length <= 900_000) {
+    // Preserve animated GIFs when under the WS transfer budget.
+    if (entry.mimeType === 'image/gif' && rawBytes.length <= 780_000) {
+      return { bytes: rawBytes, mimeType: entry.mimeType, name };
+    }
+
+    // Already WebP (e.g. rendered PDF/Office page): pass straight through to WebP-capable browsers,
+    // or transcode to JPEG on demand for non-WebP clients.
+    if (entry.mimeType === 'image/webp' && rawBytes.length <= 780_000) {
+      if (preferWebp) return { bytes: rawBytes, mimeType: 'image/webp', name };
+      const jpgFallback = await this.ensureVariant(
+        entry.id,
+        entry.filePath || null,
+        rawBytes,
+        'web',
+        'jpeg',
+        'high'
+      );
+      if (jpgFallback && jpgFallback.bytes.length <= 900_000) return { ...jpgFallback, name };
+      return { bytes: rawBytes, mimeType: 'image/webp', name };
+    }
+
+    // For full-res lightbox / file preview:
+    // 1. Always compress > 780 KB to stay strictly under Cloudflare DO 1 MiB WS frame limit.
+    // 2. When browser supports WebP, also compress > 90 KB images (and > 50 KB PNG screenshots) into
+    //    crisp 1920px WebP (2x-8x smaller over cross-border links!), keeping it only when genuinely smaller.
+    const shouldTryWebCompress =
+      rawBytes.length > 780_000 ||
+      (preferWebp &&
+        (rawBytes.length > FULL_WEBP_MIN_BYTES ||
+          (entry.mimeType === 'image/png' && rawBytes.length > FULL_PNG_WEBP_MIN_BYTES)));
+
+    if (shouldTryWebCompress) {
+      const webRes = await this.ensureVariant(
+        entry.id,
+        entry.filePath || null,
+        rawBytes,
+        'web',
+        targetFormat,
+        'high'
+      );
+      if (
+        webRes &&
+        webRes.bytes.length <= 900_000 &&
+        (rawBytes.length > 780_000 || webRes.bytes.length < rawBytes.length * 0.92)
+      ) {
         return { ...webRes, name };
       }
-      const fallbackThumb = await this.ensureVariant(entry.id, entry.filePath || null, rawBytes, 'thumb');
-      if (fallbackThumb) return { ...fallbackThumb, name };
+      if (rawBytes.length > 780_000) {
+        const fallbackThumb = await this.ensureVariant(
+          entry.id,
+          entry.filePath || null,
+          rawBytes,
+          'thumb',
+          targetFormat,
+          'high'
+        );
+        if (fallbackThumb) return { ...fallbackThumb, name };
+      }
     }
 
     if (rawBytes.length > MAX_FULL_IMAGE_BYTES) {
@@ -525,3 +889,6 @@ class BridgeMediaStore {
 }
 
 export const mediaStore = new BridgeMediaStore();
+process.once('exit', () => {
+  mediaStore.dispose();
+});

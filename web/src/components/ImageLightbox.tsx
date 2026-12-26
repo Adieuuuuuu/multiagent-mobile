@@ -21,10 +21,17 @@ import {
   type TapRecord,
   type ZoomTransform,
 } from '../lightbox-zoom';
+import {
+  acquireForegroundMediaSlot,
+  isMediaUrlLoaded,
+  markMediaUrlLoaded,
+  prefetchImageUrl,
+} from '../media-loader';
 import { IconBack, IconChevron, IconDownload, IconShare } from './BrandIcons';
 
 export interface LightboxImage {
   dataUrl: string;
+  thumbUrl?: string;
   name?: string;
   mimeType?: string;
   sizeBytes?: number;
@@ -151,6 +158,15 @@ function LightboxContent({
 
   const currentImage = useGallery ? validGallery[activeIdx] || validGallery[0] : image;
   const safeDataUrl = currentImage && SAFE_IMAGE_SRC_RE.test(currentImage.dataUrl) ? currentImage.dataUrl : null;
+  // Only show the thumbnail placeholder when it is ALREADY in browser cache (0ms hit); never fire an extra
+  // ?thumb=1 network request that would compete with the high-priority full-res image fetch.
+  const safeThumbUrl =
+    currentImage?.thumbUrl &&
+    currentImage.thumbUrl !== safeDataUrl &&
+    SAFE_IMAGE_SRC_RE.test(currentImage.thumbUrl) &&
+    isMediaUrlLoaded(currentImage.thumbUrl)
+      ? currentImage.thumbUrl
+      : null;
   const totalCount = useGallery ? validGallery.length : 1;
 
   const canPrev = useGallery && activeIdx > 0;
@@ -162,8 +178,25 @@ function LightboxContent({
 
   useEffect(() => {
     resetTransform();
-    setImgLoaded(Boolean(safeDataUrl?.startsWith('data:')));
+    const cachedAlready =
+      Boolean(safeDataUrl && isMediaUrlLoaded(safeDataUrl)) ||
+      Boolean(imgRef.current && imgRef.current.complete && imgRef.current.naturalWidth > 0 && imgRef.current.getAttribute('src') === safeDataUrl);
+    setImgLoaded(cachedAlready);
   }, [safeDataUrl, resetTransform]);
+
+  // Pause background chat thumbnail fetches while full-res lightbox image is downloading so the clicked
+  // image gets 100% network + bridge priority on iPad/mobile.
+  useEffect(() => {
+    if (!safeDataUrl || imgLoaded) return;
+    return acquireForegroundMediaSlot();
+  }, [safeDataUrl, imgLoaded]);
+
+  // Once the active full-res image finishes loading, quietly prefetch the immediate next/prev gallery images.
+  useEffect(() => {
+    if (!imgLoaded || !useGallery) return;
+    if (activeIdx + 1 < validGallery.length) prefetchImageUrl(validGallery[activeIdx + 1].dataUrl);
+    if (activeIdx - 1 >= 0) prefetchImageUrl(validGallery[activeIdx - 1].dataUrl);
+  }, [imgLoaded, useGallery, activeIdx, validGallery]);
 
   // Re-clamp pan bounds when the viewport resizes or rotates while zoomed.
   useEffect(() => {
@@ -450,7 +483,7 @@ function LightboxContent({
       if (navigator.share) {
         const res = await fetch(safeDataUrl, { credentials: 'same-origin' });
         const blob = await res.blob();
-        const file = new File([blob], fileName, { type: currentImage.mimeType || blob.type || 'image/png' });
+        const file = new File([blob], fileName, { type: blob.type || currentImage.mimeType || 'image/png' });
         if (navigator.canShare?.({ files: [file] })) {
           await navigator.share({ files: [file], title: fileName });
           return;
@@ -544,8 +577,22 @@ function LightboxContent({
           </button>
         )}
 
+        {!imgLoaded && safeThumbUrl && (
+          <img
+            src={safeThumbUrl}
+            alt=""
+            aria-hidden="true"
+            draggable={false}
+            referrerPolicy="no-referrer"
+            className="lightbox-thumb-preview"
+          />
+        )}
+
         {!imgLoaded && (
-          <div className="lightbox-loading-spinner" aria-label="加载原图中">
+          <div
+            className={`lightbox-loading-spinner${safeThumbUrl ? ' has-preview' : ''}`}
+            aria-label="加载原图中"
+          >
             <span className="thumb-spinner" />
           </div>
         )}
@@ -556,13 +603,18 @@ function LightboxContent({
           alt={fileName}
           draggable={false}
           referrerPolicy="no-referrer"
+          fetchPriority="high"
+          decoding="async"
           className={`lightbox-img ${zoomed ? 'zoomed' : ''} ${animating ? 'is-animating' : ''} ${dragging ? 'is-dragging' : ''}`}
           data-zoom-scale={transform.scale.toFixed(2)}
           style={{
             opacity: imgLoaded ? 1 : 0.01,
             transform: `translate3d(${transform.tx}px, ${transform.ty}px, 0) scale(${transform.scale})`,
           }}
-          onLoad={() => setImgLoaded(true)}
+          onLoad={() => {
+            markMediaUrlLoaded(safeDataUrl);
+            setImgLoaded(true);
+          }}
           onError={() => setImgLoaded(true)}
         />
 

@@ -107,6 +107,7 @@ import { FileViewerSheet } from './FileViewerSheet';
 import { HorizontalMediaStrip } from './HorizontalMediaStrip';
 import { ImageLightbox, type LightboxImage } from './ImageLightbox';
 import { MarkdownBody } from './MarkdownBody';
+import { MediaThumbImg } from './MediaThumbImg';
 import { ModelSheet, resolveModelDisplayParts } from './ModelSheet';
 import { OutputFilesSheet } from './OutputFilesSheet';
 import { QuestionCard, type QuestionSubmitPayload } from './QuestionCard';
@@ -1007,6 +1008,7 @@ export function ChatView({
       if (targetPos < 0) return null;
       const gallery = entries.map((e) => ({
         dataUrl: e.fullSrc,
+        thumbUrl: e.thumbSrc,
         name: e.name,
         mimeType: e.mimeType,
         sizeBytes: e.sizeBytes,
@@ -1037,6 +1039,7 @@ export function ChatView({
     if (targetPos < 0) return null;
     const gallery = visibleImages.map((x) => ({
       dataUrl: x.fullSrc,
+      thumbUrl: x.thumbSrc,
       name: x.att.name,
       mimeType: x.att.mimeType,
       sizeBytes: x.att.sizeBytes,
@@ -2647,11 +2650,9 @@ export function ChatView({
                                 aria-label={`${att.name || '图片'}，第 ${idx + 1}/${userImageAttachments.length} 张`}
                                 onClick={() => nav.pushOverlay(`lightbox:${msg.id}:${rawIdx}`)}
                               >
-                                <img
+                                <MediaThumbImg
                                   src={thumbSrc}
                                   alt={att.name || 'attachment'}
-                                  loading="lazy"
-                                  decoding="async"
                                 />
                                 <span className="thumb-index-badge" data-testid="msg-thumb-index-badge">
                                   {idx + 1}/{userImageAttachments.length}
@@ -2677,7 +2678,7 @@ export function ChatView({
                               >
                                 {posterSrc ? (
                                   <div className="composer-video-poster">
-                                    <img src={posterSrc} alt={att.name || '视频'} loading="lazy" decoding="async" />
+                                    <MediaThumbImg src={posterSrc} alt={att.name || '视频'} />
                                     <span className="video-play-badge">▶</span>
                                   </div>
                                 ) : (
@@ -2881,12 +2882,10 @@ export function ChatView({
                                       aria-label={`${entry.att.name || '图片'}，第 ${entry.pos}/${entry.total} 张`}
                                       onClick={() => nav.pushOverlay(`lightbox:${msg.id}:${entry.rawIdx}`)}
                                     >
-                                      <img
+                                      <MediaThumbImg
                                         src={entry.thumbSrc}
                                         alt={entry.att.name || 'image'}
                                         referrerPolicy="no-referrer"
-                                        loading="lazy"
-                                        decoding="async"
                                       />
                                       {entry.total > 1 && (
                                         <span className="thumb-index-badge">
@@ -2949,11 +2948,9 @@ export function ChatView({
                                       )
                                     }
                                   >
-                                    <img
+                                    <MediaThumbImg
                                       src={entry.thumbSrc}
                                       alt={entry.name || 'tool image'}
-                                      loading="lazy"
-                                      decoding="async"
                                     />
                                     {segImages.length > 1 && (
                                       <span className="thumb-index-badge">

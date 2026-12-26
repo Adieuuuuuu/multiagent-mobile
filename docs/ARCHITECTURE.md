@@ -41,7 +41,7 @@ Cloudflare Worker + Durable Object（RelayHub，WebSocket Hibernation API）
 ## 3. PWA 规范
 
 - `web/public/manifest.webmanifest`：显式 `id`、`start_url`、`scope`、`display: standalone`，拆分为 `any` 与 `maskable` 两套 `192x192` / `512x512` PNG 图标，另有 `apple-touch-icon.png` 与 PNG favicon。
-- `web/public/sw.js`（当前缓存版本 `multiagent-mobile-v59`）：`DOMContentLoaded` 立即注册；**永不缓存 `/api/*`**；导航请求网络优先（失败回退缓存壳）；静态资源 stale-while-revalidate；构建时由 `vite.config.ts` 注入 hashed JS/CSS 预缓存；`activate` 清理旧缓存；`push` 事件吞掉遗留推送并退订；新 SW 接管触发的 reload 仅在页面不可见且无写请求时执行。
+- `web/public/sw.js`（当前缓存版本 `multiagent-mobile-v60`）：`DOMContentLoaded` 立即注册；**永不缓存 `/api/*`**；导航请求网络优先（失败回退缓存壳）；静态资源 stale-while-revalidate；构建时由 `vite.config.ts` 注入 hashed JS/CSS 预缓存；`activate` 清理旧缓存；`push` 事件吞掉遗留推送并退订；新 SW 接管触发的 reload 仅在页面不可见且无写请求时执行。
 - 前端零外部 CDN 与境外字体依赖，全部系统字体栈与本地内联 SVG / PNG。
 
 ## 4. 文件与媒体通道
@@ -50,3 +50,4 @@ Cloudflare Worker + Durable Object（RelayHub，WebSocket Hibernation API）
 - 小文件/图片走二进制 WebSocket 帧或 RPC；手机上传、文件下载（>600 KB）、大视频快传走可选 R2 中转（`TEMP_UPLOADS`）。
 - 未绑定 R2 时：上传自动回退到桥的 WebSocket 分片通道；下载 ≤600 KB 走内联 base64，超过 600 KB 会明确报错需要 R2。因此完整文件体验建议启用 R2。
 - 文件预览支持图片/文本/PDF/Office/Excel 等，限制可信路径并拒绝敏感文件；部分 Office 精确预览/PDF 渲染依赖本机 Python（Windows 上还可能用 Office COM），不可用时回退到基础预览或明确报错。
+- 媒体预览性能链路：`/api/media/:id` 在鉴权后用真实 zone 域名 `${url.origin}/__media_cache/v2/...` 做 Cloudflare 边缘缓存（`X-Media-Cache: HIT|MISS`，`Vary: Accept`），支持 `Accept: image/webp` 时返回 WebP 缩略图/原图；Durable Object 对同 `mediaId` 做 inflight 并发去重；桌面桥使用常驻 Python Pillow / PyMuPDF worker 与 `high`/`normal` 优先级队列，PDF/Office 页面元信息落盘复用。前端 `web/src/media-loader.ts` 对视口可见缩略图做最多 4 并发调度，Lightbox/文件查看器打开时暂停后台缩略图并优先当前页；`FileViewerSheet` 按真实宽高预留 `aspectRatio`、首屏渲染后再启用自动翻页。

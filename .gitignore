@@ -7,7 +7,11 @@ bridge/.bridge.pid
 bridge/.bridge-watchdog.pid
 bridge/.bridge-watchdog.heartbeat
 bridge/.bridge.log
+bridge/.bridge.log.1
 bridge/.bridge.log.err
+bridge/.bridge-stderr.log
+bridge/.bridge-stderr.log.1
+bridge/.crash-reports/
 bridge/.claude-active-runs.json
 bridge/.claude-active-runs.json.tmp
 bridge/.claude-run-outcomes.json

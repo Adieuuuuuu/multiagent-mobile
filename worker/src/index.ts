@@ -197,7 +197,13 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
     const url = new URL(request.url);
     const { pathname } = url;
 
-    // 1. Static PWA assets for non-/api paths
+    // 1. Static PWA assets for non-/api paths (never expose internal edge-cache key namespace)
+    if (pathname.startsWith('/__media_cache/')) {
+      return new Response('Not Found', {
+        status: 404,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+      });
+    }
     if (!pathname.startsWith('/api/')) {
       const assetRes = await env.ASSETS.fetch(request);
       // Hashed build assets must never fall back to the SPA HTML shell: a 200 text/html for a missing
@@ -410,7 +416,7 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
       return proxyDoJson(res);
     }
 
-    // Lazy media thumbnail & full-resolution proxy (Edge-cached after auth so revisits & lightbox zoom hit POP in ~30ms)
+    // Lazy media thumbnail & full-resolution proxy (Edge-cached on this zone's real hostname after auth so revisits & lightbox zoom hit POP in ~80-150ms)
     const mediaMatch = pathname.match(/^\/api\/media\/([^/]+)$/);
     if (mediaMatch && request.method === 'GET') {
       const mediaId = mediaMatch[1];
@@ -418,18 +424,29 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
         return jsonNoStore({ error: 'Invalid mediaId' }, 400);
       }
       const thumb = url.searchParams.get('thumb') === '1' ? '1' : '0';
+      const preferWebp = /\bimage\/webp\b/i.test(request.headers.get('Accept') || '');
+      const fmt = preferWebp ? 'webp' : 'orig';
       const edgeCache = (caches as unknown as { default?: Cache }).default;
-      const cacheKey = new Request(`https://media-cache.multiagent.internal/v1/${mediaId}?thumb=${thumb}`);
+      // IMPORTANT: Cloudflare caches.default ONLY persists keys on the active zone's own hostname (`url.origin`).
+      // Using a synthetic `.internal` hostname caused silent cache misses on every single request.
+      const cacheKey = new Request(
+        `${url.origin}/__media_cache/v2/${mediaId}?thumb=${thumb}&fmt=${fmt}`,
+        { method: 'GET' }
+      );
       if (edgeCache) {
         const hit = await edgeCache.match(cacheKey).catch(() => undefined);
         if (hit) {
           const hitHeaders = new Headers(hit.headers);
           hitHeaders.set('Cache-Control', 'private, max-age=86400, immutable');
+          hitHeaders.set('Vary', 'Accept');
+          hitHeaders.set('X-Media-Cache', 'HIT');
           hitHeaders.set('X-Content-Type-Options', 'nosniff');
           return new Response(hit.body, { status: 200, headers: hitHeaders });
         }
       }
-      const res = await hub.fetch(`https://hub/media?id=${encodeURIComponent(mediaId)}&thumb=${thumb}`);
+      const res = await hub.fetch(
+        `https://hub/media?id=${encodeURIComponent(mediaId)}&thumb=${thumb}&webp=${preferWebp ? '1' : '0'}`
+      );
       if (!res.ok) {
         return proxyDoJson(res);
       }
@@ -458,6 +475,8 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
           'Content-Type': ct,
           'Content-Length': String(bytes.byteLength),
           'Cache-Control': 'private, max-age=86400, immutable',
+          'Vary': 'Accept',
+          'X-Media-Cache': 'MISS',
           'X-Content-Type-Options': 'nosniff',
         },
       });

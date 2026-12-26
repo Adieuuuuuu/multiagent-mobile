@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { basenameFromPath, formatBytes } from '@shared/format';
 import type { FilePreviewPdfPage, FilePreviewResult, FilePreviewSheetData } from '@shared/protocol';
 import { api } from '../api';
+import { acquireForegroundMediaSlot, isMediaUrlLoaded, markMediaUrlLoaded } from '../media-loader';
 import { BottomSheet } from './BottomSheet';
 import {
   DotsMatrixSpinner,
@@ -29,6 +30,28 @@ interface FileViewerSheetProps {
 }
 
 const EXCEL_ZOOMS = [0.75, 0.85, 1, 1.15, 1.3];
+const CLIENT_PREVIEW_CACHE_TTL_MS = 2 * 60_000;
+const CLIENT_PREVIEW_CACHE_MAX = 20;
+const clientPreviewCache = new Map<string, { at: number; result: FilePreviewResult }>();
+
+function getCachedFilePreview(key: string): FilePreviewResult | null {
+  const hit = clientPreviewCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > CLIENT_PREVIEW_CACHE_TTL_MS) {
+    clientPreviewCache.delete(key);
+    return null;
+  }
+  return hit.result;
+}
+
+function putCachedFilePreview(key: string, result: FilePreviewResult): void {
+  if (clientPreviewCache.has(key)) clientPreviewCache.delete(key);
+  else if (clientPreviewCache.size >= CLIENT_PREVIEW_CACHE_MAX) {
+    const oldest = clientPreviewCache.keys().next().value;
+    if (oldest) clientPreviewCache.delete(oldest);
+  }
+  clientPreviewCache.set(key, { at: Date.now(), result });
+}
 
 export function excelColLabel(colIdx: number): string {
   let n = colIdx + 1;
@@ -392,6 +415,7 @@ export function FileViewerSheet({
   const [wrapCode, setWrapCode] = useState(true);
   const [activeSheetIdx, setActiveSheetIdx] = useState(0);
   const [pdfPages, setPdfPages] = useState<FilePreviewPdfPage[]>([]);
+  const [loadedPdfPageNums, setLoadedPdfPageNums] = useState<Set<number>>(() => new Set());
   const [loadingMorePdf, setLoadingMorePdf] = useState(false);
   const [loadMoreFailed, setLoadMoreFailed] = useState(false);
   const [copiedContent, setCopiedContent] = useState(false);
@@ -435,27 +459,63 @@ export function FileViewerSheet({
       return;
     }
     let cancelled = false;
-    setLoading(true);
+    const cacheKey = `${filePath}\0${projectPath || ''}`;
+    const cached = getCachedFilePreview(cacheKey);
     setError(null);
-    setData(null);
     setMdMode('rendered');
     setActiveSheetIdx(0);
     setExcelLandscape(false);
-    setPdfPages([]);
     setLoadingMorePdf(false);
     setLoadMoreFailed(false);
     setLightboxState(null);
 
+    if (cached) {
+      setData(cached);
+      const cachedPages = cached.pdfPages || [];
+      setPdfPages(cachedPages);
+      setLoadedPdfPageNums(
+        new Set(cachedPages.filter((p) => isMediaUrlLoaded(p.fullUrl)).map((p) => p.page))
+      );
+      setLoading(false);
+    } else {
+      setLoading(true);
+      setData(null);
+      setPdfPages([]);
+      setLoadedPdfPageNums(new Set());
+    }
+
+    // Always revalidate in the background (SWR) when serving a cached preview so agent edits or
+    // bridge restarts never leave stale file contents or 404 mediaIds pinned for 2 minutes.
     api
       .previewFile({ filePath, projectPath, hintDirs })
       .then((res) => {
         if (cancelled || seq !== fileLoadSeqRef.current) return;
+        const isDegradedOffice =
+          Boolean(res.ext && /^\.(docx|doc|wps|pptx|ppt|dps|xls|et)$/i.test(res.ext)) &&
+          !res.renderedFromOffice;
+        if (!isDegradedOffice) {
+          putCachedFilePreview(cacheKey, res);
+        }
+        const unchanged =
+          cached &&
+          cached.modifiedAt === res.modifiedAt &&
+          cached.sizeBytes === res.sizeBytes &&
+          cached.kind === res.kind &&
+          cached.imageMedia?.mediaId === res.imageMedia?.mediaId &&
+          (cached.pdfPages?.[0]?.mediaId ?? '') === (res.pdfPages?.[0]?.mediaId ?? '');
+        if (unchanged) return;
         setData(res);
-        setPdfPages(res.pdfPages || []);
+        const pages = res.pdfPages || [];
+        setPdfPages(pages);
+        setLoadedPdfPageNums(
+          new Set(pages.filter((p) => isMediaUrlLoaded(p.fullUrl)).map((p) => p.page))
+        );
       })
       .catch((err) => {
         if (cancelled || seq !== fileLoadSeqRef.current) return;
-        setError(err instanceof Error ? err.message : '读取文件失败');
+        if (!cached) {
+          setError(err instanceof Error ? err.message : '读取文件失败');
+        }
       })
       .finally(() => {
         if (!cancelled && seq === fileLoadSeqRef.current) setLoading(false);
@@ -524,12 +584,27 @@ export function FileViewerSheet({
     [data, loadingMorePdf, resolved, pdfPages, projectPath, onNotify]
   );
 
+  // Pause background chat thumbnails while opening a file or loading its first rendered page so Word/PPT/PDF
+  // gets 100% network + bridge priority.
+  const firstPdfPage = pdfPages[0];
+  const waitingForFirstPage = Boolean(
+    open && (loading || (firstPdfPage && !loadedPdfPageNums.has(firstPdfPage.page)))
+  );
+  useEffect(() => {
+    if (!waitingForFirstPage) return;
+    return acquireForegroundMediaSlot();
+  }, [waitingForFirstPage]);
+
   // Auto-load next 4 rendered pages as the user scrolls near the bottom of a multi-page PDF / PPT / Word preview.
+  // Wait until page 1 has actually loaded (and each card reserves its aspect-ratio height!) so 0px-height
+  // unloaded images on tall iPad viewports cannot cascade-fetch the entire document on initial open.
   const hasRenderedPages = pdfPages.length > 0;
   const hasMorePages = Boolean(data && (data.pdfPageCount || 0) > pdfPages.length);
+  const firstPageReady = !firstPdfPage || loadedPdfPageNums.has(firstPdfPage.page);
   const showingRenderedPages =
     hasMorePages &&
     hasRenderedPages &&
+    firstPageReady &&
     (data?.kind === 'pdf' || data?.kind === 'slides' || data?.kind === 'markdown');
   useEffect(() => {
     if (!open || !showingRenderedPages || loadingMorePdf || loadMoreFailed) return;
@@ -541,7 +616,7 @@ export function FileViewerSheet({
           void handleLoadMorePdfPages(false);
         }
       },
-      { rootMargin: '360px 0px' }
+      { rootMargin: '280px 0px' }
     );
     obs.observe(sentinel);
     return () => obs.disconnect();
@@ -566,36 +641,58 @@ export function FileViewerSheet({
   const openPageInLightbox = (idx: number) => {
     const gallery: LightboxImage[] = pdfPages.map((pg) => ({
       dataUrl: pg.fullUrl,
+      thumbUrl: pg.thumbUrl,
       name: `${displayName} · 第 ${pg.page}/${data?.pdfPageCount || pdfPages.length} 页`,
-      mimeType: 'image/jpeg',
+      mimeType: 'image/webp',
     }));
     const target = gallery[idx] || gallery[0];
     if (target) setLightboxState({ image: target, gallery, initialIndex: idx });
   };
 
+  const markPdfPageSettled = (pageNum: number, url: string, ok: boolean) => {
+    if (ok) markMediaUrlLoaded(url);
+    setLoadedPdfPageNums((prev) => {
+      if (prev.has(pageNum)) return prev;
+      const next = new Set(prev);
+      next.add(pageNum);
+      return next;
+    });
+  };
+
   const renderPageImages = (unitLabel = '页') => (
     <div className="fv-pdf-pages" data-testid="fv-rendered-pages">
-      {pdfPages.map((pg, idx) => (
-        <div key={pg.page} className="fv-pdf-page-card">
-          <div className="fv-pdf-page-label">
-            第 {pg.page} / {data?.pdfPageCount || pdfPages.length} {unitLabel}
+      {pdfPages.map((pg, idx) => {
+        const aspect = pg.width && pg.height ? `${pg.width} / ${pg.height}` : undefined;
+        const isPageLoaded = loadedPdfPageNums.has(pg.page);
+        return (
+          <div key={pg.page} className="fv-pdf-page-card">
+            <div className="fv-pdf-page-label">
+              第 {pg.page} / {data?.pdfPageCount || pdfPages.length} {unitLabel}
+            </div>
+            <button
+              type="button"
+              className={`fv-pdf-img-btn${isPageLoaded ? ' is-loaded' : ' is-loading'}`}
+              style={aspect ? { aspectRatio: aspect } : undefined}
+              aria-label={`放大查看第 ${pg.page} ${unitLabel}`}
+              onClick={() => openPageInLightbox(idx)}
+            >
+              <img
+                src={pg.fullUrl}
+                alt={`Page ${pg.page}`}
+                width={pg.width || undefined}
+                height={pg.height || undefined}
+                loading={idx === 0 ? 'eager' : 'lazy'}
+                fetchPriority={idx === 0 ? 'high' : 'auto'}
+                decoding="async"
+                className="fv-pdf-img"
+                style={aspect ? { aspectRatio: aspect } : undefined}
+                onLoad={() => markPdfPageSettled(pg.page, pg.fullUrl, true)}
+                onError={() => markPdfPageSettled(pg.page, pg.fullUrl, false)}
+              />
+            </button>
           </div>
-          <button
-            type="button"
-            className="fv-pdf-img-btn"
-            aria-label={`放大查看第 ${pg.page} ${unitLabel}`}
-            onClick={() => openPageInLightbox(idx)}
-          >
-            <img
-              src={pg.fullUrl}
-              alt={`Page ${pg.page}`}
-              loading={idx < 2 ? 'eager' : 'lazy'}
-              decoding="async"
-              className="fv-pdf-img"
-            />
-          </button>
-        </div>
-      ))}
+        );
+      })}
       {(data?.pdfPageCount || 0) > pdfPages.length && (
         <>
           <div ref={loadMoreSentinelRef} style={{ height: 1 }} aria-hidden="true" />
@@ -841,6 +938,7 @@ export function FileViewerSheet({
                       setLightboxState({
                         image: {
                           dataUrl: data.imageMedia.fullUrl,
+                          thumbUrl: data.imageMedia.thumbUrl,
                           name: data.name,
                           mimeType: data.mimeType,
                           sizeBytes: data.sizeBytes,
@@ -848,7 +946,13 @@ export function FileViewerSheet({
                       })
                     }
                   >
-                    <img src={data.imageMedia.fullUrl} alt={data.name} className="fv-img-preview" />
+                    <img
+                      src={data.imageMedia.fullUrl}
+                      alt={data.name}
+                      fetchPriority="high"
+                      decoding="async"
+                      className="fv-img-preview"
+                    />
                   </button>
                 </div>
               )}

@@ -12,6 +12,7 @@
 | **P2** | 首屏加载与 SW 更新 | 打开 PWA 不得出现“列表刚出来又整页刷新二次转圈”；SW 更新（`controllerchange`）只允许在页面 `hidden` 且无写入时静默交接，**可见页严禁自动 `window.location.reload()`**。 | `web/src/main.tsx`、`web/public/sw.js` | 本地/线上二次打开确认无多余 reload；新版本发布后确认可见页不会突然刷新。 |
 | **P3** | 进入会话与刷新无闪烁 | 首次进入/切换会话只转一次加载圈并直接显示最新详情（不用旧缓存占屏）；**已加载会话**在重连、前台恢复、静默刷新时原地更新，严禁清空消息、重置滚动或打断输入框/草稿。 | `web/src/App.tsx`（`loadSessionDetail`）、`web/src/components/ChatView.tsx` | 在手机/移动视口反复进入会话、切后台再回来、重连，确认不闪屏、不丢草稿。 |
 | **P4** | 大文件与超大会话不阻塞 | 超大 Claude/Codex 会话（几十 MB JSONL）不得阻塞列表刷新或击穿 Cloudflare WS 1 MiB 帧上限；桥传输裁剪与 `(mtime, size)` 缓存必须有效。 | `bridge/src/adapters/*.ts`、`bridge/src/hub-client.ts` | 用真实长会话检查首页与详情耗时，看桥日志是否阻塞。 |
+| **P5** | 图片与文件预览加载性能（含 iPad Safari） | Cloudflare `/api/media/:id` 的 `caches.default` 必须使用真实 zone 域名 `url.origin`（禁止 `.internal` 假域名导致 0% 命中）；前端缩略图按视口可见 + 最多 4 并发调度，打开 Lightbox / 文件预览时暂停后台缩略图；Lightbox 0ms 先显示已缓存缩略图；Word/PPT/PDF 预览卡片必须设置真实 `aspectRatio` 且等第 1 页加载完再挂载自动翻页哨兵，禁止 0px 高度级联拉取整份文档；桥端使用常驻 Python Pillow / PyMuPDF worker + WebP 编码 + 磁盘元信息快路径。 | `worker/src/index.ts`、`worker/src/hub-do.ts`、`bridge/src/media-store.ts`、`bridge/src/file-reader.ts`、`web/src/media-loader.ts`、`web/src/components/MediaThumbImg.tsx`、`ImageLightbox.tsx`、`FileViewerSheet.tsx` | 线上实测 `/api/media/*` 返回 `X-Media-Cache: HIT`、WebP 体积与真实耗时；iPad 视口打开多图会话检查并发 ≤ 4、未预拉屏外图片、文档不级联拉页。 |
 
 ## 2. 实时状态、未读与排序红线
 

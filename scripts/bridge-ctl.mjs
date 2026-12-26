@@ -138,12 +138,11 @@ async function up() {
     }
     console.log(`Ignoring stale PID ${existing} (process not alive or --force override)`);
   }
-  const tsxCli = path.join(ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs');
-  const entry = path.join(ROOT, 'bridge', 'src', 'index.ts');
+  const runner = path.join(ROOT, 'scripts', 'bridge-runner.mjs');
 
   let pid = 0;
   if (process.platform === 'win32') {
-    const cmdLine = `"${process.execPath}" node_modules/tsx/dist/cli.mjs bridge/src/index.ts`;
+    const cmdLine = `"${process.execPath}" scripts/bridge-runner.mjs`;
     const psScript = [
       `$startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly;`,
       `$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${cmdLine.replace(/'/g, "''")}'; CurrentDirectory = '${ROOT.replace(/'/g, "''")}'; ProcessStartupInformation = $startup };`,
@@ -157,12 +156,11 @@ async function up() {
     });
     pid = readPid() || 0;
   } else {
-    const out = fs.openSync(LOG_FILE, 'a');
-    const child = spawn(process.execPath, [tsxCli, entry], {
+    const child = spawn(process.execPath, [runner], {
       cwd: ROOT,
       detached: true,
       windowsHide: true,
-      stdio: ['ignore', out, out],
+      stdio: 'ignore',
     });
     child.unref();
     pid = child.pid || 0;

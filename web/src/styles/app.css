@@ -3832,6 +3832,23 @@ button.question-choice:active:not(:disabled) {
   display: block;
 }
 
+.media-thumb-img.is-loading {
+  background: var(--surface-hover);
+  animation: media-thumb-pulse 1.35s ease-in-out infinite;
+  transition: opacity 0.16s ease-out;
+}
+
+.media-thumb-img.is-loaded {
+  opacity: 1;
+  animation: none;
+  transition: opacity 0.16s ease-out;
+}
+
+@keyframes media-thumb-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.85; }
+}
+
 .thumb-index-badge {
   position: absolute;
   right: 4px;
@@ -6730,7 +6747,20 @@ button.question-choice:active:not(:disabled) {
   color: var(--text-tertiary);
 }
 
-/* Lightbox Loading Spinner (#9) */
+/* Lightbox Loading Spinner (#9) & Instant 0ms Thumbnail Preview */
+.lightbox-thumb-preview {
+  position: absolute;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 6px;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  opacity: 0.92;
+  z-index: 1;
+}
+
 .lightbox-loading-spinner {
   position: absolute;
   inset: 0;
@@ -6738,6 +6768,16 @@ button.question-choice:active:not(:disabled) {
   align-items: center;
   justify-content: center;
   pointer-events: none;
+  z-index: 2;
+}
+
+.lightbox-loading-spinner.has-preview {
+  inset: auto 16px calc(22px + var(--safe-bottom)) auto;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.68);
+  border: 1px solid rgba(255, 255, 255, 0.16);
 }
 
 /* Fixed-height hint slot below New Chat agent grid so switching to Claude NEVER shifts hero upward (Item 9) */
@@ -7458,9 +7498,14 @@ button.question-choice:active:not(:disabled) {
   padding: 0;
   margin: 0;
   border: none;
-  background: transparent;
+  background: var(--surface-hover);
   cursor: zoom-in;
   line-height: 0;
+  overflow: hidden;
+}
+
+.fv-pdf-img-btn.is-loading {
+  animation: media-thumb-pulse 1.35s ease-in-out infinite;
 }
 
 .fv-pdf-img {

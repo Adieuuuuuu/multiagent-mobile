@@ -35,6 +35,7 @@ import type {
 import { SessionAlertTracker } from './alert-tracker.js';
 import type { BridgeConfig } from './config.js';
 import {
+  disposePdfRenderWorker,
   isClaudeScratchWorkspacePath,
   isPlausibleProjectPath,
   prepareDesktopFileDownload,
@@ -726,6 +727,8 @@ export class HubBridgeClient {
       this.ws = null;
     }
     this.uploads.disposeAll();
+    mediaStore.dispose();
+    disposePdfRenderWorker();
     await Promise.all(Object.values(this.adapters).map((a) => a.stop().catch(() => {})));
   }
 
@@ -1725,7 +1728,7 @@ export class HubBridgeClient {
       } else if (method === 'get_media') {
         const mediaId = typeof p.mediaId === 'string' ? p.mediaId.trim() : '';
         if (!/^m_[0-9a-f]{12,24}$/i.test(mediaId)) throw new Error('Invalid mediaId');
-        const media = await mediaStore.getMediaBytes(mediaId, Boolean(p.thumb));
+        const media = await mediaStore.getMediaBytes(mediaId, Boolean(p.thumb), Boolean(p.preferWebp));
         this.sendBinaryMediaResponse(reqId, media.bytes, media.mimeType, media.name);
         return;
       } else if (method === 'subscribe_session') {
