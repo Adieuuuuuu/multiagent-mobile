@@ -1695,6 +1695,83 @@ button.composer-thumb.msg-attachments-thumb:active {
   opacity: 0.86;
 }
 
+/* Sent-message file card: rectangular 66px-tall tile matching image thumbs, pure SVG file icon + 1/N badge. */
+.msg-attachments-file {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  height: 66px;
+  min-width: 176px;
+  max-width: 248px;
+  padding: 7px 10px;
+  border-radius: 11px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-page);
+  flex-shrink: 0;
+  scroll-snap-align: start;
+  text-align: left;
+  color: var(--text);
+  margin: 0;
+  font: inherit;
+  -webkit-appearance: none;
+  appearance: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button.msg-attachments-file {
+  cursor: pointer;
+}
+
+button.msg-attachments-file:active {
+  opacity: 0.84;
+}
+
+.msg-file-icon {
+  flex-shrink: 0;
+  display: block;
+}
+
+.msg-file-meta {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  height: 100%;
+}
+
+.msg-file-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-all;
+}
+
+.msg-file-sub {
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-right: 34px;
+}
+
+.msg-attachments-file .thumb-index-badge,
+.composer-file-chip .thumb-index-badge {
+  background: var(--surface-hover);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+  backdrop-filter: none;
+}
+
 /* Tool-result screenshots (Read images / SendUserFile attachments) under a segment tool strip or inside Steps */
 .composer-attachments-strip.msg-tool-attachments-strip {
   padding: 4px 0 6px;
@@ -3771,6 +3848,11 @@ button.question-choice:active:not(:disabled) {
   backdrop-filter: blur(4px);
 }
 
+.thumb-index-badge.is-inline {
+  position: static;
+  flex-shrink: 0;
+}
+
 .thumb-uploading-overlay {
   position: absolute;
   inset: 0;
@@ -3911,6 +3993,21 @@ button.question-choice:active:not(:disabled) {
   border-radius: 99px;
   background: var(--blue);
   transition: width 0.15s ease;
+}
+
+.composer-file-icon {
+  flex-shrink: 0;
+  display: block;
+}
+
+.composer-file-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: space-between;
+  align-self: stretch;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .composer-file-del {
@@ -5554,8 +5651,11 @@ button.question-choice:active:not(:disabled) {
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: auto;
+  overflow: hidden;
   padding: 12px;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .lightbox-nav-btn {
@@ -5599,15 +5699,24 @@ button.question-choice:active:not(:disabled) {
   max-height: 100%;
   object-fit: contain;
   border-radius: 6px;
-  transition: transform 0.18s ease;
-  cursor: zoom-in;
+  transform-origin: center center;
+  will-change: transform;
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.lightbox-img.is-animating {
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .lightbox-img.zoomed {
-  max-width: none;
-  max-height: none;
-  width: 170%;
-  cursor: zoom-out;
+  cursor: grab;
+}
+
+.lightbox-img.zoomed.is-dragging {
+  cursor: grabbing;
 }
 
 /* Native Antigravity Delete Confirmation Modal (Item 5: 1:1 video replica) */
@@ -7942,8 +8051,8 @@ button.question-choice:active:not(:disabled) {
   left: calc(var(--wide-sidebar-w) + 1px);
 }
 /* iPad standalone keeps the composer close to the bottom edge like phones (still clears the home indicator). */
-:root[data-pwa-top-ramp="true"] .composer-dock.floating-chat-dock,
-:root[data-pwa-top-ramp="true"] .composer-dock:not(.floating-chat-dock) {
+:root[data-ipad-standalone="true"] .composer-dock.floating-chat-dock,
+:root[data-ipad-standalone="true"] .composer-dock:not(.floating-chat-dock) {
   padding-bottom: max(10px, calc(var(--safe-bottom) - 16px));
 }
 /* Sidebar agent pills: "All" is a fixed capsule; agent pills are sized by useSidebarFilterPills

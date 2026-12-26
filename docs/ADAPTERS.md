@@ -18,7 +18,7 @@
 | 文件/图片/产物 | 支持 | 支持 | 支持 |
 | 后台任务 | 视桌面端返回 | `thread/backgroundTerminals/list` + turn item 兜底 | 桥托管回合与 transcript 展示 |
 
-三端都归一化到 `shared/protocol.ts` 的 `AgentCapabilities` / `SessionSummary` / `SessionDetail` / `Message` / `Step` / `PendingQuestion` 等模型。
+三端都归一化到 `shared/protocol.ts` 的 `AgentCapabilities` / `SessionSummary` / `SessionDetail` / `Message` / `Step` / `PendingQuestion` 等模型。上传文件在 prompt 中的路径/内联标记由三端适配器统一经 `bridge/src/uploaded-media.ts` 的 `buildUploadedAttachmentsFromText` 转为 `MessageAttachment(kind: "file")`，前端显示为文件卡片并隐藏本机路径提示词。
 
 ## 2. 各端数据位置与启动条件
 

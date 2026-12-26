@@ -1,21 +1,27 @@
 /**
  * iOS / iPadOS standalone PWA viewport helpers.
  *
- * 1) WebKit standalone viewport lie (iOS/iPadOS 26): on cold start (and while "undocked")
- *    `100dvh`, `100svh`, `window.innerHeight` and `visualViewport.height` report the screen
- *    height MINUS `env(safe-area-inset-top)`, leaving a bottom gap equal to the top safe area.
- *    In standalone mode there is no URL bar, so `100vh` / `100lvh` equal the real full-screen
- *    height (validated on iPhone 12/14/15 Pro and iPad Pro iOS 26.x in rcarmo/piclaw docs/PWA.md
- *    and WebKit bug 254868: "workaround confirmed: use vh in standalone").
+ * 1) WebKit standalone viewport behavior (iOS/iPadOS 26):
+ *    - Translucent status bar (`black-translucent`, WebView starts at y=0 behind the status bar):
+ *      `env(safe-area-inset-top)` > 0, while `100dvh`/`window.innerHeight`/`visualViewport.height`
+ *      under-report by `safeAreaInsetTop` on cold start (leaving a bottom gap). Using `100vh`
+ *      recovers the true full-screen height (WebKit bug 254868).
+ *    - Opaque status bar (`black` / `default`, WebView starts below the status bar):
+ *      `env(safe-area-inset-top)` === 0 and `window.innerHeight` IS the true visible WebView
+ *      height (`screenHeight - statusBarHeight`), whereas `100vh` still equals the full physical
+ *      screen height — using `100vh` pushes the bottom of the app off-screen by the status bar
+ *      height (~32px on iPad, clipping the composer). Therefore `100vh` must ONLY be used when
+ *      `safeAreaInsetTop > 0`; opaque installs use `window.innerHeight`.
  *    Keep in sync with the pre-paint bootstrap in `web/index.html`.
  *
- * 2) iPadOS 26 Liquid Glass scroll-edge blur: installed web apps get a system progressive blur
- *    drawn ~40px below the status bar over page content. Web content cannot switch it off in
- *    edge-to-edge standalone mode, so we reserve a solid top band (`--pwa-top-ramp`) so header
- *    controls sit below the blur zone. iPad standalone only — iPhone and browser tabs are untouched.
+ * 2) iPadOS 26 Liquid Glass scroll-edge blur: translucent edge-to-edge standalone web apps
+ *    (`safeAreaInsetTop > 0`) get a system progressive blur drawn ~40px below the status bar over
+ *    page content, so we reserve a solid top band (`--pwa-top-ramp`) to keep header controls below
+ *    the blur zone. Opaque status bar installs (`safeAreaInsetTop === 0`) start below the status
+ *    bar with zero blur and do not need the extra top ramp.
  *
- *    Ramp sizing (measured from iPad screenshots): with env(safe-area-inset-top)=32px the
- *    blur fades out ~72-75px from the screen top (white title text at 48px keeps only ~55% peak
+ *    Ramp sizing (measured from translucent iPad screenshots): with env(safe-area-inset-top)=32px
+ *    the blur fades out ~72-75px from the screen top (white title text at 48px keeps only ~55% peak
  *    brightness, ~90% at 67px, 100% by 74px+). Header text sits ~9px inside --safe-top, so
  *    32 + 36 + 9 = 77px clears the blur while keeping the top bar as high as possible.
  */
@@ -32,6 +38,8 @@ export interface AppHeightInput {
   innerHeight: number;
   visualViewportHeight: number | null;
   iosStandalone: boolean;
+  /** Measured CSS `env(safe-area-inset-top)` in px (0 when WebView sits below an opaque status bar). */
+  safeAreaInsetTop?: number;
 }
 
 /** True only for iOS/iPadOS Home Screen web apps (`navigator.standalone` is iOS-specific). */
@@ -56,28 +64,64 @@ export function isIPadStandalone(probe: PwaEnvProbe): boolean {
 }
 
 /**
+ * Reserve the 36px iPad top blur ramp only when the standalone WebView extends behind a translucent
+ * status bar (`safeAreaInsetTop > 0`). Opaque status bar installs already sit clear of the blur.
+ */
+export function shouldReserveIPadTopRamp(probe: PwaEnvProbe, safeAreaInsetTop: number): boolean {
+  return isIPadStandalone(probe) && safeAreaInsetTop > 0;
+}
+
+/** Create a zero-size hidden probe element for measuring `env(safe-area-inset-top)` without layout churn. */
+export function createSafeAreaTopProbe(): HTMLDivElement | null {
+  if (typeof document === 'undefined' || !document.documentElement) return null;
+  const el = document.createElement('div');
+  el.style.cssText =
+    'position:fixed;top:0;left:0;width:0;height:0;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top, 0px);';
+  document.documentElement.appendChild(el);
+  return el;
+}
+
+/** Measure resolved CSS `env(safe-area-inset-top)` in px (0 when below an opaque status bar or on desktop). */
+export function measureSafeAreaInsetTop(probeEl?: HTMLElement | null): number {
+  if (typeof window === 'undefined' || typeof document === 'undefined' || !document.documentElement) return 0;
+  const ownsProbe = !probeEl;
+  const el = probeEl || createSafeAreaTopProbe();
+  if (!el) return 0;
+  try {
+    const px = parseFloat(window.getComputedStyle(el).paddingTop);
+    return Number.isFinite(px) && px > 0 ? Math.round(px) : 0;
+  } catch {
+    return 0;
+  } finally {
+    if (ownsProbe) el.remove();
+  }
+}
+
+/**
  * Value for the `--app-height` custom property.
  * - Keyboard open (`innerHeight - visualViewport.height > 120`): shrink to the visual viewport.
- * - iOS/iPadOS standalone: `100vh` (the only unit that reports the true full screen height).
- * - Otherwise (Safari tab / Android / desktop): pixel `innerHeight` as before.
+ * - Translucent iOS/iPadOS standalone (`safeAreaInsetTop > 0`): `100vh` (compensates for WebKit bug 254868).
+ * - Opaque iOS/iPadOS standalone (`safeAreaInsetTop === 0`) and browser tabs / Android / desktop:
+ *   pixel `innerHeight` (avoids 100vh overflowing past the bottom edge below an opaque status bar).
  * Returns null when the measurement is unusable (< 200px).
  */
 export function resolveAppHeight({
   innerHeight,
   visualViewportHeight,
   iosStandalone,
+  safeAreaInsetTop = 0,
 }: AppHeightInput): string | null {
   const innerH = Math.round(innerHeight);
   const vvH = visualViewportHeight === null ? innerH : Math.round(visualViewportHeight);
   const keyboardOpen = visualViewportHeight !== null && innerH - vvH > 120;
   if (keyboardOpen) return vvH > 200 ? `${vvH}px` : null;
-  if (iosStandalone) return '100vh';
+  if (iosStandalone && safeAreaInsetTop > 0) return '100vh';
   return innerH > 200 ? `${innerH}px` : null;
 }
 
 /**
  * Measured app-shell height in px for overlay clamping (menus/popovers). `window.innerHeight`
- * lies on iPadOS 26 standalone and ignores the keyboard-open shrink applied to the shell.
+ * lies on translucent iPadOS 26 standalone and ignores the keyboard-open shrink applied to the shell.
  */
 export function getAppViewportHeight(): number {
   if (typeof document !== 'undefined') {

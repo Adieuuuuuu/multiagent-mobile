@@ -62,7 +62,7 @@ import {
 import { resolveToolImagePreviewPath } from '../file-reader.js';
 import { getLocalAnnotation, setLocalAnnotation } from '../local-annotations.js';
 import { mediaStore } from '../media-store.js';
-import { buildVideoAttachmentsFromText } from '../uploaded-media.js';
+import { buildUploadedAttachmentsFromText } from '../uploaded-media.js';
 import { addOpenedProject, listOpenedProjects } from '../opened-projects.js';
 import { collectSessionOutputFiles } from '../output-files.js';
 import type { AdapterEvents, DesktopAdapter, GetSessionDetailOptions } from '../types.js';
@@ -2335,7 +2335,7 @@ export function parseClaudeTranscriptJsonl(raw: string): {
           cleanEnd = false;
           const steerAtts: NonNullable<ChatMessage['attachments']> = [
             ...buildUploadedPathImageAttachments(extractUploadedPathsFromClaudeText(steerText)),
-            ...buildVideoAttachmentsFromText(steerText),
+            ...buildUploadedAttachmentsFromText(steerText),
           ];
           const steerDisplayText = steerAtts.length > 0 ? normalizeUploadedMediaDisplayText(steerText) : steerText;
           const steerId = String(rec.uuid || `cc-steer-${i}`);
@@ -2439,7 +2439,7 @@ export function parseClaudeTranscriptJsonl(raw: string): {
         tailEnded = false;
         const diskAtts: NonNullable<ChatMessage['attachments']> = [
           ...buildUploadedPathImageAttachments(extractUploadedPathsFromClaudeText(cleaned)),
-          ...buildVideoAttachmentsFromText(cleaned),
+          ...buildUploadedAttachmentsFromText(cleaned),
         ];
         const displayContent = diskAtts.length > 0 ? normalizeUploadedMediaDisplayText(cleaned) : cleaned;
         messages.push({
@@ -2626,7 +2626,7 @@ export function parseClaudeTranscriptJsonl(raw: string): {
         }
         attachments.push(
           ...buildUploadedPathImageAttachments(extractUploadedPathsFromClaudeText(joined)),
-          ...buildVideoAttachmentsFromText(joined)
+          ...buildUploadedAttachmentsFromText(joined)
         );
         const displayJoined = attachments.length > 0 ? normalizeUploadedMediaDisplayText(joined) : joined;
         if (joined || attachments.length > 0) {
@@ -7199,7 +7199,7 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
       : `${imgPrefix}${payload.text.trim() || CLAUDE_IMAGE_ONLY_PROMPT}`;
     const liveAttachments: NonNullable<ChatMessage['attachments']> = [
       ...buildUploadedPathImageAttachments(savedImgs),
-      ...buildVideoAttachmentsFromText(finalPrompt),
+      ...buildUploadedAttachmentsFromText(finalPrompt),
     ];
     const liveDisplayPrompt = liveAttachments.length > 0 ? normalizeUploadedMediaDisplayText(finalPrompt) : finalPrompt;
 
@@ -7797,7 +7797,7 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
     const newPrompt = `${imgPrefix}${payload.text.trim() || CLAUDE_IMAGE_ONLY_PROMPT}`;
     const newAttachments: NonNullable<ChatMessage['attachments']> = [
       ...buildUploadedPathImageAttachments(savedImgs),
-      ...buildVideoAttachmentsFromText(newPrompt),
+      ...buildUploadedAttachmentsFromText(newPrompt),
     ];
     this.spawnClaudeTurn(rec, newPrompt, 'new', model, effort, permissionMode, {
       attachments: newAttachments.length > 0 ? newAttachments : undefined,

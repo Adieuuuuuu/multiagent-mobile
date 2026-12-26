@@ -19,6 +19,7 @@ import { BottomSheet } from './BottomSheet';
 import { HorizontalMediaStrip } from './HorizontalMediaStrip';
 import {
   DotsMatrixSpinner,
+  FileTypeIcon,
   IconArrowUp,
   IconChevron,
   IconClose,
@@ -541,7 +542,7 @@ export function QueuePreviewSheet({
             <div className="queue-preview-files">
               {cur.files.map((f) => (
                 <div key={f.id} className="composer-file-chip">
-                  <IconFile size={15} />
+                  <FileTypeIcon name={f.name} size={20} className="composer-file-icon" />
                   <div className="composer-file-meta">
                     <span className="composer-file-name">{f.name}</span>
                     {f.sizeBytes > 0 && <span className="composer-file-size">{formatBytes(f.sizeBytes)}</span>}
@@ -841,7 +842,7 @@ export function EditQueueSheet({
                       <span className="video-play-badge">▶</span>
                     </div>
                   ) : (
-                    <IconFile size={15} />
+                    <FileTypeIcon name={f.name} size={20} className="composer-file-icon" />
                   )}
                   <div className="composer-file-meta">
                     <span className="composer-file-name">{f.name}</span>

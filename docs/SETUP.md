@@ -150,7 +150,7 @@ npm run smoke:adapters   # 只读检查三端桌面端（需要对应桌面端�
 
 - `https://<域名>/api/health` 返回 `{"ok":true,"service":"multiagent-mobile",...}`
 - 未登录访问 `https://<域名>/api/state` 返回 401
-- `/manifest.webmanifest` 与 `/sw.js` 返回 200，`sw.js` 含 `multiagent-mobile-v56`（或你修改后的版本号）
+- `/manifest.webmanifest` 与 `/sw.js` 返回 200，`sw.js` 含 `multiagent-mobile-v59`（或你修改后的版本号）
 - `npm run bridge:status` 的 health 显示 `cloudConnected: true`；手机打开配对链接能登录、看到真实会话列表并打开真实会话
 - 需要写测试时（发送消息/新建会话）必须先征得用户明确同意，且只写入用户指定的测试会话/项目
 

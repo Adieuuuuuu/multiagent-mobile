@@ -30,17 +30,31 @@
           if (asb) asb.setAttribute('content', dark ? 'black' : 'default');
         } catch (e) {}
         // Separate try block: a blocked localStorage/media query must not skip the standalone
-        // viewport bootstrap. Keep in sync with web/src/pwa-viewport.ts: iOS/iPadOS standalone
-        // uses 100vh (innerHeight and dvh under-report by the top safe area on iPadOS 26 → bottom
-        // gap), and iPad standalone reserves a solid top band below the status bar so iPadOS 26's
-        // system scroll-edge blur does not smear the header.
+        // viewport bootstrap. Keep in sync with web/src/pwa-viewport.ts: translucent iOS/iPadOS
+        // standalone (`env(safe-area-inset-top) > 0`) uses 100vh + the iPad top blur ramp; opaque
+        // status bar installs (`black`/`default`, `env(safe-area-inset-top) === 0`) start below
+        // the status bar so innerHeight is the true visible height (100vh would clip the bottom).
         try {
           var nav = window.navigator || {};
           if (nav.standalone === true) {
-            document.documentElement.style.setProperty('--app-height', '100vh');
             var ua = nav.userAgent || '';
             var isIPad = /iPad/.test(ua) || (nav.platform === 'MacIntel' && (nav.maxTouchPoints || 0) > 1);
-            if (isIPad) document.documentElement.dataset.pwaTopRamp = 'true';
+            if (isIPad) document.documentElement.dataset.ipadStandalone = 'true';
+            var safeTop = 0;
+            try {
+              var probe = document.createElement('div');
+              probe.style.cssText =
+                'position:fixed;top:0;left:0;width:0;height:0;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top, 0px);';
+              document.documentElement.appendChild(probe);
+              safeTop = parseFloat(window.getComputedStyle(probe).paddingTop) || 0;
+              probe.remove();
+            } catch (e2) {}
+            if (safeTop > 0) {
+              document.documentElement.style.setProperty('--app-height', '100vh');
+              if (isIPad) document.documentElement.dataset.pwaTopRamp = 'true';
+            } else if (window.innerHeight > 200) {
+              document.documentElement.style.setProperty('--app-height', Math.round(window.innerHeight) + 'px');
+            }
           }
         } catch (e) {}
       })();

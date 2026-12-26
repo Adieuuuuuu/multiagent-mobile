@@ -4,6 +4,8 @@
 
 这个仓库是**可直接部署的公开安装版**：完整的前端 PWA 壳子、共享协议、三端桌面桥、Cloudflare Worker 后端、部署脚本与文档都在这里。个人域名、密钥、真实会话、内部验收记录、开发测试夹具和个人文件已经全部移除；前端页面、样式与交互保持原样，你的 Agent 只需要配置**你自己的电脑、桌面端和云端账号**。
 
+**最核心的复用资产是已经设计完成的前端界面与视觉资产**：整体页面、多端布局、Agent 品牌 Logo、应用/PWA 图标、53 个厂商模型 Logo、19 类文件类型纯 SVG 符号都在 `web/` 里直接可用。先看下方预览，完整资产地图与复用规范见 [`docs/SHOWCASE.md`](docs/SHOWCASE.md)。
+
 ---
 
 ## 🚀 最快用法：把仓库链接发给你的 Agent
@@ -20,6 +22,21 @@ Agent 读完仓库后按 [`AGENT_PROMPT.md`](AGENT_PROMPT.md) 执行：先核对
 
 ---
 
+## 前端设计资产（核心复用内容）
+
+<p>
+  <img src="docs/showcase/home-light.png" width="250" alt="手机首页 · 浅色" />
+  <img src="docs/showcase/chat-light.png" width="250" alt="手机对话页 · 文件卡片" />
+  <img src="docs/showcase/wide-two-pane-dark.png" width="500" alt="宽屏双栏 · 深色" />
+</p>
+
+- **页面与多端布局**：手机单栏首页 / 对话 / 新建会话、iPad 竖屏宽版、iPad 横屏/宽屏桌面双栏（可拖拽侧栏 + 对话区）；全部在同一套 `web/` 代码中。
+- **图标与 Logo**：`web/public/icons/`（应用 192/512、maskable、apple-touch、favicon、三端 Agent 品牌图标）；`web/src/assets/providers/*.svg`（53 个模型厂商 Logo，本地打包零 CDN）；`web/src/components/BrandIcons.tsx`（`AppLogo`、`AgentLogo`、`ModelLogo`、`FileTypeIcon` 与全部线性 UI 图标）。
+- **文件类型符号**：19 类彩色纯 SVG（PDF / Word / Excel / PPT / Markdown / JS / TS / React / Python / JSON / 配置 / 数据库 / 脚本 / 图片 / 音视频 / 压缩包等），不套灰色外框，直接用于已发送文件卡片、输入框待发送 chip、排队消息与文件查看器。
+- **设计规范**：黑白单色 UI + 系统字体栈 + 零外部资源 + 完整深浅色主题；详见 [`docs/SHOWCASE.md`](docs/SHOWCASE.md) 与 [`docs/UX-BASELINES.md`](docs/UX-BASELINES.md)。**部署时不要重写前端壳子**；后端与云端账号配置交给执行部署的 Agent 用命令 / Computer Use 完成。
+
+---
+
 ## 它能做什么
 
 - **统一首页**：按 Today / Yesterday / 日期分组，显示 Agent 品牌图标、标题、摘要、项目与运行状态；支持搜索、筛选、置顶、项目折叠、深浅色主题，宽屏/iPad 自动切换双栏布局。
@@ -29,6 +46,7 @@ Agent 读完仓库后按 [`AGENT_PROMPT.md`](AGENT_PROMPT.md) 执行：先核对
   - **Claude Code Desktop (3p)**：读取 `%LOCALAPPDATA%\Claude-3p` 会话记录与 `~/.claude/projects` transcript，通过桌面端内置 `claude.exe` 收发并流式回传。
 - **对话体验**：完整历史（超长会话分页加载）、可展开步骤/工具调用/文件改动、实时思考与工具活动、任务清单、排队消息（编辑/拖拽/预览）、Subagent 与 Background Task、会话中提问与审批卡片、收尾选择窗。
 - **文件与多媒体**：图片/视频/PDF/Office/Excel 预览与全屏文件查看器，手机上传图片和任意文件到电脑，大文件下载可走可选的 R2 通道。
+- **上传文件卡片与大图手势**：用户气泡顶部以 66px 高卡片展示已上传文件（纯 SVG 文件类型图标、两行文件名/大小、`1/N` 数量角标，自动隐藏本机路径提示词，待发送区同样使用文件类型图标与角标）；大图预览单击不误关，支持双击按点击点 1x ↔ 2.5x 缩放、双指捏合 1x–5x 连续缩放与平移、放大后拖动、未放大横滑切图。
 - **PWA**：黑白单色 UI、系统字体栈、零外部 CDN、离线只读快照、桌面桥离线提示、匹配系统深浅色。
 
 ---
@@ -78,9 +96,10 @@ docs/
   DEPLOYMENT.md         Cloudflare 部署、域名、R2、Computer Use / CUA Driver
   ADAPTERS.md           三端真实数据源、接口、配置项、能力与已知边界
   ARCHITECTURE.md       架构与安全设计
+  SHOWCASE.md           前端设计资产总览：页面截图、多端布局、Logo/图标/文件符号地图
   UX-BASELINES.md       前端体验与性能红线（不要改坏）
 shared/                 前后端共享协议与格式化逻辑
-web/                    React + Vite 手机 PWA（manifest / SW / 图标）
+web/                    React + Vite 手机 PWA（页面/组件/样式/图标/文件符号/厂商 Logo；核心复用资产）
 worker/                 Cloudflare Worker、Durable Object、鉴权
 bridge/                 Node.js 桌面桥与三端适配器
 scripts/                配对、改密、桥控制、只读冒烟
@@ -140,6 +159,7 @@ npm run pair -- --url https://<你的域名>
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | 部署方案选择、Cloudflare 步骤、R2、域名、Computer Use 边界与上线核验 |
 | [`docs/ADAPTERS.md`](docs/ADAPTERS.md) | 三端数据位置、接口、环境变量、支持能力与降级方式 |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 通信链路、鉴权、参数边界、PWA 规则 |
+| [`docs/SHOWCASE.md`](docs/SHOWCASE.md) | 前端设计资产总览：页面/多端布局截图、Logo、PWA 图标、厂商与文件类型 SVG 地图 |
 | [`docs/UX-BASELINES.md`](docs/UX-BASELINES.md) | 刷新、首屏、会话、交互与三端统一的防回退红线 |
 
 ---

@@ -130,10 +130,14 @@ function mergeAttachmentLists(
   return { merged, changed };
 }
 
-function hasBridgeImages(attachments: NonNullable<ChatMessage['attachments']>): boolean {
+function hasBridgeAttachments(attachments: NonNullable<ChatMessage['attachments']>): boolean {
   return (
     attachments.length > 0 &&
-    attachments.every((att) => Boolean(att.mediaId || att.thumbUrl || att.fullUrl || att.dataUrl))
+    attachments.every((att) =>
+      att.kind === 'file'
+        ? Boolean(att.name || att.sourcePath)
+        : Boolean(att.mediaId || att.thumbUrl || att.fullUrl || att.dataUrl)
+    )
   );
 }
 
@@ -177,7 +181,7 @@ export function applySentAttachmentOverlays(
       messages[idx] = { ...msg, attachments: merged };
       changed = true;
     }
-    if (!hasBridgeImages(existing)) {
+    if (!hasBridgeAttachments(existing)) {
       // Bridge detail still has no attachments (e.g. old bridge or registration lag): keep the local
       // preview alive beyond the soft window so the image and hidden path marker never disappear.
       kept.push({ ...overlay, expiresAt: Math.max(overlay.expiresAt, now + SOFT_MERGE_TTL_MS) });

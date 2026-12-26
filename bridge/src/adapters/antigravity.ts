@@ -53,7 +53,7 @@ import {
   removeCreatedProjectDir,
 } from '../folders.js';
 import { mediaStore, mimeFromImagePath } from '../media-store.js';
-import { buildVideoAttachmentsFromText } from '../uploaded-media.js';
+import { buildUploadedAttachmentsFromText } from '../uploaded-media.js';
 import { collectSessionOutputFiles } from '../output-files.js';
 import type { AdapterEvents, DesktopAdapter, GetSessionDetailOptions } from '../types.js';
 
@@ -1397,8 +1397,8 @@ export function parseAntigravitySteps(
           });
         }
       }
-      // Mobile-uploaded desktop videos are passed as local path markers in the prompt; expose poster chips in the bubble.
-      attachments.push(...buildVideoAttachmentsFromText(text));
+      // Mobile-uploaded desktop videos/files are passed as local path markers in the prompt; expose cards in the bubble.
+      attachments.push(...buildUploadedAttachmentsFromText(text));
       const userCfg = (ui.userConfig as Record<string, unknown>) || {};
       const plannerCfg = (userCfg.plannerConfig as Record<string, unknown>) || {};
       const planModel =
@@ -3730,9 +3730,9 @@ export class AntigravityAdapter implements DesktopAdapter {
     }
     const recentAttachments: NonNullable<ChatMessage['attachments']> = [
       ...(this.buildRecentSendAttachments(inlineMedia, sentAt) || []),
-      ...buildVideoAttachmentsFromText(payload.text || initialText),
+      ...buildUploadedAttachmentsFromText(payload.text || initialText),
     ];
-    const recentDisplayText = recentAttachments.some((a) => a.kind === 'video')
+    const recentDisplayText = recentAttachments.some((a) => a.kind === 'video' || a.kind === 'file')
       ? normalizeUploadedMediaDisplayText(payload.text || initialText)
       : initialText;
     if (recentDisplayText || recentAttachments.length > 0) {
@@ -4099,8 +4099,8 @@ export class AntigravityAdapter implements DesktopAdapter {
     if (!hasImages && !deferPrompt && initialText) {
       const sentAt = Date.now();
       this.markTurnPendingStart(nativeId, sentAt);
-      const recentAttachments = buildVideoAttachmentsFromText(payload.text || initialText);
-      const recentDisplayText = recentAttachments.some((a) => a.kind === 'video')
+      const recentAttachments = buildUploadedAttachmentsFromText(payload.text || initialText);
+      const recentDisplayText = recentAttachments.some((a) => a.kind === 'video' || a.kind === 'file')
         ? normalizeUploadedMediaDisplayText(payload.text || initialText)
         : initialText;
       const prev = (this.recentSends.get(nativeId) || []).filter((s) => sentAt - s.ts < 30_000);

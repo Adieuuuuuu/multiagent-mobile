@@ -26,13 +26,15 @@
 
 | 编号 | 保护项 | 硬红线 | 敏感热路径文件 | 验证方式 |
 |---|---|---|---|---|
-| **U1** | 输入框、键盘与弹层位置 | 回车换行不误发；底部工具栏对齐、无多余右侧滚动条；软键盘弹起时输入框与底部弹层（含 iPad 横屏）自动避让；已有会话输入框**禁止**出现切换 Agent 入口。 | `web/src/components/ChatView.tsx`、`NewChatView.tsx`、`web/src/App.tsx`、`web/src/styles/app.css` | 在手机/iPad 视口实际输入多行与多行草稿，确认键盘避让与工具栏对齐。 |
+| **U1** | 输入框、键盘与弹层位置 | 回车换行不误发；底部工具栏对齐、无多余右侧滚动条；软键盘弹起时输入框与底部弹层（含 iPad 横屏）自动避让；已有会话输入框**禁止**出现切换 Agent 入口；iOS/iPadOS 独立 PWA 仅在半透明状态栏（`env(safe-area-inset-top) > 0`）使用 `100vh` 与 iPad `36px` 顶部避模糊留白，不透明状态栏（`black`/`default`，`env(safe-area-inset-top) === 0`）必须使用 `innerHeight` 并保留 `data-ipad-standalone` 底部边距，严禁再用 `100vh` 把输入框底边顶出屏幕。 | `web/index.html`、`web/src/pwa-viewport.ts`、`web/src/components/ChatView.tsx`、`NewChatView.tsx`、`web/src/App.tsx`、`web/src/styles/app.css` | 在手机/iPad 视口（半透明与不透明状态栏两种独立 PWA）实际输入多行草稿与开关软键盘，确认键盘避让、工具栏对齐、输入框底边不被裁切。 |
 | **U2** | 分层返回栈与草稿保留 | 侧滑/返回逐层关闭弹窗（FileDiff → Files → Chat → Home）不直接退出 PWA；点完成通知胶囊跳转后，返回必须回到跳转前的页面（含搜索抽屉关键词、新建页、设置页）；切换会话/返回/刷新/发送失败不丢草稿与附件。 | `web/src/hooks/useNavigationStack.ts`、`useDrafts.ts`、`App.tsx` | 手动走一遍搜索 → 会话 → 返回、通知跳转 → 返回、切会话草稿保留。 |
 | **U3** | 新建与发送 0ms 即时反馈 | 点发送立即上屏真实用户文本/缩略图与诚实进度（不造假步骤/时长）；新建页默认项目走 `recentProjectId` → 首个真实项目，不默认选虚拟「无项目」（但「无项目」在列表置顶）。 | `web/src/App.tsx`、`NewChatView.tsx`、`shared/format.ts` | 新建会话时检查默认项目与发送后的即时应答。 |
 | **U4** | 全局禁选字与宽屏侧栏 | 除输入控件外禁用浏览器文字选中与系统长按菜单；宽屏加载圈居中于右栏、侧栏 Agent 胶囊随宽度平滑缩放且 `All` 保持胶囊形。 | `web/src/pwa-viewport.ts`、`useSidebarFilterPills.ts`、`App.tsx`、`app.css` | 在手机视口长按正文、在 iPad/宽屏缩放窗口验证。 |
 | **U5** | 首页搜索抽屉交互 | 搜索复用标准 `BottomSheet`（把手、动画、遮罩、返回关闭）；右侧 `×` 仅清空输入并留在抽屉；空查询展示最近搜索历史（≤8 条），有关键词时抽屉内平铺直出会话；点进会话返回时保留搜索抽屉与关键词（不自动弹键盘）。 | `HomeView.tsx`、`BottomSheet.tsx`、`useNavigationStack.ts`、`App.tsx`、`app.css` | 手动执行搜索 → 点进会话 → 返回，确认关键词、滚动位置与键盘行为。 |
 | **U6** | 全屏文件预览与 Excel 真网格 | 文件预览统一为全屏抽屉；操作栏不放「本机打开 (WPS)」，PDF/Word/PPT 不显示多余切换条；Excel 使用全高二维可拖动网格（列标/行号/合并单元格/冻结表头/底部 Sheet/缩放），禁止回退成单列文本；翻页走批量 `file_pdf_pages` 且媒体接口鉴权后命中边缘缓存。 | `FileViewerSheet.tsx`、`BottomSheet.tsx`、`bridge/src/file-reader.ts`、`worker/src/index.ts` | 用真实 PDF / Excel / Word 文件打开预览，滑动翻页并检查返回栈。 |
 | **U7** | 排队消息与底部堆叠顺序 | 底部浮栏自上而下固定「Subagent → Background Task → 排队消息 → 输入框」；多条排队不放「清空全部」；展开箭头收起朝上、展开朝下；点正文弹 `QueuePreviewSheet` 可滑动看全文并执行立即发送/编辑/取消；拖拽排序用对称中点判定。 | `QueueSheets.tsx`、`ChatView.tsx`、`app.css` | 在运行中连续发送多条消息，拖动排序并展开/预览。 |
+| **U8** | 图片大图预览手势（ImageLightbox） | 点开大图后**单击图片或舞台背景不做任何动作**（不缩放、不误关）；**双击**在 1x ↔ 2.5x 间按点击点锚定缩放切换；**双指捏合**支持 1x–5x 连续缩放与同步平移（放手自动回弹对齐边界），放大态单指拖动平移，未放大态单指横滑切换画廊；关闭仍由返回键 / 顶部返回按钮 / Esc 负责。 | `web/src/components/ImageLightbox.tsx`、`web/src/lightbox-zoom.ts`、`web/src/styles/app.css` | 在手机/平板视口用手指或触摸事件实测点击、双击、捏合、回弹、拖动与横滑切图。 |
+| **U9** | 已上传文件卡片与输入框文件 chip | 用户气泡顶部横向媒体条内的文件卡片固定为约 `66px` 高长方形（与图片缩略图等高对齐）：左侧直接展示彩色纯 SVG 文件类型图标（不套灰色外框），右侧两行显示完整文件名与大小/类型，右下角 `1/N` 角标；带本机路径时点击打开文件预览；用户气泡不显示「已从手机上传文件到电脑本机 / Attached local file」路径提示词，旧桥/缓存缺附件时也要能从文本回退解析。待发送文件 chip 与排队预览/编辑同样使用 `FileTypeIcon`、`1/N` 角标（仅非视频文件计数），发送/上传失败时保留可重试状态。 | `web/src/components/ChatView.tsx`、`NewChatView.tsx`、`QueueSheets.tsx`、`BrandIcons.tsx`、`web/src/styles/app.css`、`shared/format.ts`、`bridge/src/uploaded-media.ts`、`bridge/src/adapters/*.ts` | 手动上传单文件、图+多文件混排、纯文件无文案，检查卡片高度/图标/角标/路径提示词隐藏/点击预览；三端各检查一次上传文件在真实会话里的展示。 |
 
 ## 4. 视觉与三端统一红线
 

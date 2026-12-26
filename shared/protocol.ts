@@ -310,7 +310,7 @@ export interface StepDetailResult {
 }
 
 export interface MessageAttachment {
-  kind: 'image' | 'video';
+  kind: 'image' | 'video' | 'file';
   mimeType: string;
   mediaId?: string;
   thumbUrl?: string;
@@ -319,7 +319,7 @@ export interface MessageAttachment {
   dataUrl?: string;
   name?: string;
   sizeBytes?: number;
-  /** Local desktop file backing this attachment when it came from a real file (e.g. Codex inline markdown images). */
+  /** Local desktop file backing this attachment when it came from a real file (e.g. Codex inline markdown images or mobile uploaded files). */
   sourcePath?: string;
   /** Video duration in seconds (video attachments only). */
   durationSec?: number;

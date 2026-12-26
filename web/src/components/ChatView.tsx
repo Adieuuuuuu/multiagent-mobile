@@ -9,7 +9,7 @@ import {
   formatResetAbsoluteTime,
   getAssistantFinalText,
   isVisibleActivityStep,
-  normalizeUploadedMediaDisplayText,
+  resolveUserMessageAttachments,
   shouldShowTurnFileChanges,
   resolveLiveActivityText,
   summarizeActivitySteps,
@@ -67,6 +67,8 @@ import {
   ModelLogo,
   DotsMatrixSpinner,
   FileTypeBadge,
+  FileTypeIcon,
+  resolveFileIconMeta,
   IconArrowDown,
   IconArrowUp,
   IconBack,
@@ -158,6 +160,12 @@ interface ChatViewProps {
       posterDataUrl?: string;
       durationSec?: number;
       sizeBytes?: number;
+    }>;
+    previewFiles?: Array<{
+      name: string;
+      mimeType?: string;
+      sizeBytes?: number;
+      desktopPath?: string;
     }>;
     clientMsgId?: string;
     autoResume?: boolean;
@@ -1403,6 +1411,14 @@ export function ChatView({
           durationSec: f.durationSec,
           sizeBytes: f.sizeBytes,
         }));
+      const previewDocFiles = readyFiles
+        .filter((f) => !(f.kind === 'video' || (f.mimeType || '').startsWith('video/')))
+        .map((f) => ({
+          name: f.name,
+          mimeType: f.mimeType,
+          sizeBytes: f.sizeBytes,
+          desktopPath: f.desktopPath,
+        }));
 
       opts.onBeforeSend?.();
       await onSendMessage({
@@ -1414,6 +1430,7 @@ export function ChatView({
         desktopImages: desktopImgsToSend.length > 0 ? desktopImgsToSend : undefined,
         previewImages: previewImgs.length > 0 ? previewImgs : undefined,
         previewVideos: previewVids.length > 0 ? previewVids : undefined,
+        previewFiles: previewDocFiles.length > 0 ? previewDocFiles : undefined,
         clientMsgId: opts.clientMsgId,
         autoResume: opts.autoResume,
       });
@@ -1565,6 +1582,15 @@ export function ChatView({
             name: f.name,
             sizeBytes: f.sizeBytes,
             durationSec: f.durationSec,
+          })),
+        ...failedReadyFiles
+          .filter((f) => !(f.kind === 'video' || (f.mimeType || '').startsWith('video/')))
+          .map((f) => ({
+            kind: 'file' as const,
+            mimeType: f.mimeType || 'application/octet-stream',
+            name: f.name,
+            sizeBytes: f.sizeBytes,
+            sourcePath: f.desktopPath,
           })),
       ];
       setPendingSendState({
@@ -2577,8 +2603,8 @@ export function ChatView({
             outputDeliverables.length > DELIVERABLES_PAGE && !deliverablesExpanded
               ? outputDeliverables.slice(0, DELIVERABLES_PAGE)
               : outputDeliverables;
-          const isUserWithMedia = msg.role === 'user' && (msg.attachments?.length || 0) > 0;
-          const userDisplayContent = isUserWithMedia ? normalizeUploadedMediaDisplayText(msg.content) : msg.content;
+          const resolvedUser = resolveUserMessageAttachments(msg);
+          const userDisplayContent = resolvedUser.displayContent;
           // An interrupted segment that the bridge already auto-resumed stays silent: only the resumed
           // continuation in the same turn (before the next real user message) suppresses its gap notice.
           const supersededByAutoResume =
@@ -2591,11 +2617,12 @@ export function ChatView({
               }
               return false;
             })();
-          const userAttachments = msg.role === 'user' ? msg.attachments || [] : [];
+          const userAttachments = msg.role === 'user' ? resolvedUser.attachments : [];
           const userImageAttachments = userAttachments
             .map((att, rawIdx) => ({ att, rawIdx }))
             .filter((x) => x.att.kind === 'image');
           const userVideoAttachments = userAttachments.filter((att) => att.kind === 'video');
+          const userFileAttachments = userAttachments.filter((att) => att.kind === 'file');
 
           return (
             <div key={msg.id} className="msg-block" data-role={msg.role}>
@@ -2660,6 +2687,44 @@ export function ChatView({
                                   <span className="composer-file-name">{att.name || '视频'}</span>
                                   <span className="composer-file-size">{meta || '视频'}</span>
                                 </div>
+                              </div>
+                            );
+                          })}
+                          {userFileAttachments.map((att, idx) => {
+                            const displayName = att.name || basenameFromPath(att.sourcePath) || '文件';
+                            const subLabel = formatBytes(att.sizeBytes) || resolveFileIconMeta(displayName).label;
+                            const badgeText = `${idx + 1}/${userFileAttachments.length}`;
+                            const inner = (
+                              <>
+                                <FileTypeIcon name={displayName} size={26} className="msg-file-icon" />
+                                <div className="msg-file-meta">
+                                  <span className="msg-file-name">{displayName}</span>
+                                  <span className="msg-file-sub">{subLabel}</span>
+                                </div>
+                                <span className="thumb-index-badge" data-testid="msg-file-index-badge">
+                                  {badgeText}
+                                </span>
+                              </>
+                            );
+                            return att.sourcePath ? (
+                              <button
+                                key={`file-${idx}`}
+                                type="button"
+                                className="msg-attachments-file is-clickable"
+                                data-testid={`msg-file-${msg.id}-${idx}`}
+                                aria-label={`${displayName}，第 ${badgeText} 个文件`}
+                                onClick={() => openFilePathOrCopy(att.sourcePath!)}
+                              >
+                                {inner}
+                              </button>
+                            ) : (
+                              <div
+                                key={`file-${idx}`}
+                                className="msg-attachments-file"
+                                data-testid={`msg-file-${msg.id}-${idx}`}
+                                aria-label={`${displayName}，第 ${badgeText} 个文件`}
+                              >
+                                {inner}
                               </div>
                             );
                           })}
@@ -3077,10 +3142,12 @@ export function ChatView({
         {/* Immediate honest upload/send status for an existing chat while images finish uploading */}
         {pendingSendState && !pendingCreateState && (() => {
           const pMsg = pendingSendState.userMsg;
-          const pAtts = pMsg.attachments || [];
+          const resolvedPending = resolveUserMessageAttachments(pMsg);
+          const pAtts = resolvedPending.attachments;
           const pImgs = pAtts.filter((a) => a.kind === 'image');
           const pVids = pAtts.filter((a) => a.kind === 'video');
-          const pText = pAtts.length > 0 ? normalizeUploadedMediaDisplayText(pMsg.content) : pMsg.content;
+          const pFiles = pAtts.filter((a) => a.kind === 'file');
+          const pText = resolvedPending.displayContent;
           return (
             <>
               <div className="msg-block" data-role="user" data-testid="pending-send-user-msg">
@@ -3123,6 +3190,22 @@ export function ChatView({
                               </div>
                             </div>
                           ))}
+                          {pFiles.map((att, idx) => {
+                            const displayName = att.name || basenameFromPath(att.sourcePath) || '文件';
+                            const subLabel = formatBytes(att.sizeBytes) || resolveFileIconMeta(displayName).label;
+                            return (
+                              <div key={`pfile-${idx}`} className="msg-attachments-file">
+                                <FileTypeIcon name={displayName} size={26} className="msg-file-icon" />
+                                <div className="msg-file-meta">
+                                  <span className="msg-file-name">{displayName}</span>
+                                  <span className="msg-file-sub">{subLabel}</span>
+                                </div>
+                                <span className="thumb-index-badge">
+                                  {idx + 1}/{pFiles.length}
+                                </span>
+                              </div>
+                            );
+                          })}
                         </HorizontalMediaStrip>
                       )}
                       {pText && <CollapsibleUserText text={pText} msgId={pMsg.id} />}
@@ -3539,58 +3622,72 @@ export function ChatView({
                       </button>
                     </div>
                   ))}
-                  {pendingFiles.map((f) => {
-                    const isVideo = f.kind === 'video' || (f.mimeType || '').startsWith('video/');
-                    const dur = formatVideoDuration(f.durationSec);
-                    const isUploading = f.uploadStatus === 'uploading';
-                    const isErr = f.uploadStatus === 'error';
-                    const subText = isUploading
-                      ? f.uploadPhase === 'pc'
-                        ? `同步到电脑 ${f.uploadProgress ?? 0}%`
-                        : `上传至云端 ${f.uploadProgress ?? 0}%`
-                      : isErr
-                        ? f.uploadError || '上传失败'
-                        : [formatBytes(f.sizeBytes), dur, f.desktopPath ? '已传至电脑' : ''].filter(Boolean).join(' · ');
-                    return (
-                      <div
-                        key={f.id}
-                        className={`composer-file-chip ${isErr ? 'error' : ''} ${isVideo ? 'video' : ''}`}
-                        data-testid="composer-file-chip"
-                      >
-                        {f.posterDataUrl ? (
-                          <div className="composer-video-poster">
-                            <img src={f.posterDataUrl} alt={f.name} />
-                            <span className="video-play-badge">▶</span>
-                          </div>
-                        ) : (
-                          <IconFile size={16} />
-                        )}
-                        <div className="composer-file-meta">
-                          <span className="composer-file-name">{f.name}</span>
-                          <span className={`composer-file-size ${isErr ? 'error' : ''}`}>{subText}</span>
-                          {isUploading && (
-                            <div className="upload-mini-bar">
-                              <div
-                                className="upload-mini-fill"
-                                style={{ width: `${Math.max(4, f.uploadProgress ?? 0)}%` }}
-                              />
-                            </div>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          className="composer-file-del"
-                          aria-label="移除文件"
-                          onClick={() => {
-                            cancelPendingFileUpload(f.id);
-                            setPendingFiles((prev) => prev.filter((x) => x.id !== f.id));
-                          }}
-                        >
-                          ×
-                        </button>
-                      </div>
+                  {(() => {
+                    const nonVideoFiles = pendingFiles.filter(
+                      (pf) => !(pf.kind === 'video' || (pf.mimeType || '').startsWith('video/'))
                     );
-                  })}
+                    let nonVideoCursor = 0;
+                    return pendingFiles.map((f) => {
+                      const isVideo = f.kind === 'video' || (f.mimeType || '').startsWith('video/');
+                      const nonVideoIdx = isVideo ? -1 : nonVideoCursor++;
+                      const dur = formatVideoDuration(f.durationSec);
+                      const isUploading = f.uploadStatus === 'uploading';
+                      const isErr = f.uploadStatus === 'error';
+                      const subText = isUploading
+                        ? f.uploadPhase === 'pc'
+                          ? `同步到电脑 ${f.uploadProgress ?? 0}%`
+                          : `上传至云端 ${f.uploadProgress ?? 0}%`
+                        : isErr
+                          ? f.uploadError || '上传失败'
+                          : [formatBytes(f.sizeBytes), dur, f.desktopPath ? '已传至电脑' : ''].filter(Boolean).join(' · ');
+                      return (
+                        <div
+                          key={f.id}
+                          className={`composer-file-chip ${isErr ? 'error' : ''} ${isVideo ? 'video' : ''}`}
+                          data-testid="composer-file-chip"
+                        >
+                          {f.posterDataUrl ? (
+                            <div className="composer-video-poster">
+                              <img src={f.posterDataUrl} alt={f.name} />
+                              <span className="video-play-badge">▶</span>
+                            </div>
+                          ) : (
+                            <FileTypeIcon name={f.name} size={24} className="composer-file-icon" />
+                          )}
+                          <div className="composer-file-meta">
+                            <span className="composer-file-name">{f.name}</span>
+                            <span className={`composer-file-size ${isErr ? 'error' : ''}`}>{subText}</span>
+                            {isUploading && (
+                              <div className="upload-mini-bar">
+                                <div
+                                  className="upload-mini-fill"
+                                  style={{ width: `${Math.max(4, f.uploadProgress ?? 0)}%` }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                          <div className="composer-file-right">
+                            <button
+                              type="button"
+                              className="composer-file-del"
+                              aria-label="移除文件"
+                              onClick={() => {
+                                cancelPendingFileUpload(f.id);
+                                setPendingFiles((prev) => prev.filter((x) => x.id !== f.id));
+                              }}
+                            >
+                              ×
+                            </button>
+                            {!isVideo && nonVideoFiles.length >= 1 && (
+                              <span className="thumb-index-badge is-inline" data-testid="composer-file-index-badge">
+                                {nonVideoIdx + 1}/{nonVideoFiles.length}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    });
+                  })()}
                 </HorizontalMediaStrip>
               </>
             )}

@@ -24,6 +24,7 @@ import {
   AgentLogo,
   ModelLogo,
   DotsMatrixSpinner,
+  FileTypeIcon,
   IconArrowUp,
   IconCamera,
   IconCheck,
@@ -639,54 +640,68 @@ export function NewChatView({
                     </button>
                   </div>
                 ))}
-                {pendingFiles.map((f) => {
-                  const isVideo = f.kind === 'video' || (f.mimeType || '').startsWith('video/');
-                  const dur = formatVideoDuration(f.durationSec);
-                  const isUploading = f.uploadStatus === 'uploading';
-                  const isErr = f.uploadStatus === 'error';
-                  const subText = isUploading
-                    ? f.uploadPhase === 'pc'
-                      ? `同步到电脑 ${f.uploadProgress ?? 0}%`
-                      : `上传至云端 ${f.uploadProgress ?? 0}%`
-                    : isErr
-                      ? f.uploadError || '上传失败'
-                      : [formatBytes(f.sizeBytes), dur, f.desktopPath ? '已传至电脑' : ''].filter(Boolean).join(' · ');
-                  return (
-                    <div key={f.id} className={`composer-file-chip ${isErr ? 'error' : ''} ${isVideo ? 'video' : ''}`}>
-                      {f.posterDataUrl ? (
-                        <div className="composer-video-poster">
-                          <img src={f.posterDataUrl} alt={f.name} />
-                          <span className="video-play-badge">▶</span>
-                        </div>
-                      ) : (
-                        <IconFile size={16} />
-                      )}
-                      <div className="composer-file-meta">
-                        <span className="composer-file-name">{f.name}</span>
-                        <span className={`composer-file-size ${isErr ? 'error' : ''}`}>{subText}</span>
-                        {isUploading && (
-                          <div className="upload-mini-bar">
-                            <div
-                              className="upload-mini-fill"
-                              style={{ width: `${Math.max(4, f.uploadProgress ?? 0)}%` }}
-                            />
-                          </div>
-                        )}
-                      </div>
-                      <button
-                        type="button"
-                        className="composer-file-del"
-                        aria-label="移除文件"
-                        onClick={() => {
-                          cancelPendingFileUpload(f.id);
-                          setPendingFiles((prev) => prev.filter((x) => x.id !== f.id));
-                        }}
-                      >
-                        ×
-                      </button>
-                    </div>
+                {(() => {
+                  const nonVideoFiles = pendingFiles.filter(
+                    (pf) => !(pf.kind === 'video' || (pf.mimeType || '').startsWith('video/'))
                   );
-                })}
+                  let nonVideoCursor = 0;
+                  return pendingFiles.map((f) => {
+                    const isVideo = f.kind === 'video' || (f.mimeType || '').startsWith('video/');
+                    const nonVideoIdx = isVideo ? -1 : nonVideoCursor++;
+                    const dur = formatVideoDuration(f.durationSec);
+                    const isUploading = f.uploadStatus === 'uploading';
+                    const isErr = f.uploadStatus === 'error';
+                    const subText = isUploading
+                      ? f.uploadPhase === 'pc'
+                        ? `同步到电脑 ${f.uploadProgress ?? 0}%`
+                        : `上传至云端 ${f.uploadProgress ?? 0}%`
+                      : isErr
+                        ? f.uploadError || '上传失败'
+                        : [formatBytes(f.sizeBytes), dur, f.desktopPath ? '已传至电脑' : ''].filter(Boolean).join(' · ');
+                    return (
+                      <div key={f.id} className={`composer-file-chip ${isErr ? 'error' : ''} ${isVideo ? 'video' : ''}`}>
+                        {f.posterDataUrl ? (
+                          <div className="composer-video-poster">
+                            <img src={f.posterDataUrl} alt={f.name} />
+                            <span className="video-play-badge">▶</span>
+                          </div>
+                        ) : (
+                          <FileTypeIcon name={f.name} size={24} className="composer-file-icon" />
+                        )}
+                        <div className="composer-file-meta">
+                          <span className="composer-file-name">{f.name}</span>
+                          <span className={`composer-file-size ${isErr ? 'error' : ''}`}>{subText}</span>
+                          {isUploading && (
+                            <div className="upload-mini-bar">
+                              <div
+                                className="upload-mini-fill"
+                                style={{ width: `${Math.max(4, f.uploadProgress ?? 0)}%` }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                        <div className="composer-file-right">
+                          <button
+                            type="button"
+                            className="composer-file-del"
+                            aria-label="移除文件"
+                            onClick={() => {
+                              cancelPendingFileUpload(f.id);
+                              setPendingFiles((prev) => prev.filter((x) => x.id !== f.id));
+                            }}
+                          >
+                            ×
+                          </button>
+                          {!isVideo && nonVideoFiles.length >= 1 && (
+                            <span className="thumb-index-badge is-inline" data-testid="composer-file-index-badge">
+                              {nonVideoIdx + 1}/{nonVideoFiles.length}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  });
+                })()}
               </HorizontalMediaStrip>
             </>
           )}

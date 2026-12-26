@@ -63,7 +63,7 @@ import {
 } from '../folders.js';
 import { getLocalAnnotation, setLocalAnnotation } from '../local-annotations.js';
 import { mediaStore } from '../media-store.js';
-import { buildVideoAttachmentsFromText } from '../uploaded-media.js';
+import { buildUploadedAttachmentsFromText } from '../uploaded-media.js';
 import { collectSessionOutputFiles } from '../output-files.js';
 import type { AdapterEvents, DesktopAdapter, GetSessionDetailOptions } from '../types.js';
 
@@ -1886,7 +1886,7 @@ export function parseCodexTurns(
           }
         }
         const rawText = parts.join('\n').trim();
-        attachments.push(...buildVideoAttachmentsFromText(rawText));
+        attachments.push(...buildUploadedAttachmentsFromText(rawText));
         const text = attachments.length > 0 ? normalizeUploadedMediaDisplayText(rawText) : rawText;
         if (text || attachments.length > 0) {
           if (!turnStartMs && rawItemTs > 0) turnStartMs = rawItemTs;
@@ -2787,7 +2787,7 @@ export function parseCodexRolloutJsonl(
       }
       const joined = textParts.join('\n').trim();
       if (role === 'user') {
-        attachments.push(...buildVideoAttachmentsFromText(joined));
+        attachments.push(...buildUploadedAttachmentsFromText(joined));
         const displayJoined = attachments.length > 0 ? normalizeUploadedMediaDisplayText(joined) : joined;
         if (displayJoined || attachments.length > 0) {
           // Within an active rollout turn only the first user message opens the turn; later ones are
@@ -5294,7 +5294,9 @@ export class CodexAdapter implements DesktopAdapter {
     const trimmed = text.trim();
     const atts = attachments && attachments.length > 0 ? attachments : undefined;
     if (!trimmed && !atts) return;
-    const displayText = atts?.some((a) => a.kind === 'video') ? normalizeUploadedMediaDisplayText(text) : trimmed;
+    const displayText = atts?.some((a) => a.kind === 'video' || a.kind === 'file')
+      ? normalizeUploadedMediaDisplayText(text)
+      : trimmed;
     const cutoff = Date.now() - 30_000;
     const prev = (this.recentSends.get(nativeId) || []).filter((s) => s.ts >= cutoff);
     prev.push({ text: displayText, ts, ...(atts ? { attachments: atts } : {}) });
@@ -5341,7 +5343,7 @@ export class CodexAdapter implements DesktopAdapter {
         sizeBytes: reg.sizeBytes,
       });
     }
-    out.push(...buildVideoAttachmentsFromText(payload.text || ''));
+    out.push(...buildUploadedAttachmentsFromText(payload.text || ''));
     return out.length > 0 ? out : undefined;
   }
 

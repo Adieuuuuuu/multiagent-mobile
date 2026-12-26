@@ -8,6 +8,7 @@ import type {
   SessionDetail,
   SessionSummary,
 } from '@shared/protocol';
+import { normalizeUploadedMediaDisplayText } from '@shared/format';
 import { applySnapshotPatch } from '@shared/snapshot-diff';
 import { api, type StateResponse } from './api';
 import { AgentLogo } from './components/BrandIcons';
@@ -44,10 +45,13 @@ import {
   type SentAttachmentOverlay,
 } from './sent-attachments';
 import {
+  createSafeAreaTopProbe,
   isIPadStandalone,
   isIOSStandalone,
   isIOSTouchDevice,
+  measureSafeAreaInsetTop,
   resolveAppHeight,
+  shouldReserveIPadTopRamp,
 } from './pwa-viewport';
 import {
   OPTIMISTIC_RUNNING_TTL_MS,
@@ -1071,10 +1075,11 @@ export function App() {
   }, [theme]);
 
   // Keep --app-height synced with the real viewport height (see web/src/pwa-viewport.ts):
-  // iOS/iPadOS standalone uses 100vh because innerHeight/dvh under-report by the top safe area
-  // on iPadOS 26, leaving a bottom gap; keyboard-open shrinks to visualViewport; everything else
-  // keeps using window.innerHeight. Also flags the iPad standalone top band reserved below the
-  // status bar for iPadOS 26's system scroll-edge blur (pre-paint copy lives in web/index.html).
+  // Translucent iOS/iPadOS standalone (env(safe-area-inset-top) > 0) uses 100vh + the iPad top
+  // blur ramp because innerHeight under-reports by safeTop on iPadOS 26; opaque status bar
+  // installs (black/default, env(safe-area-inset-top) === 0) sit below the status bar so
+  // innerHeight is the true visible height (100vh would clip the composer at the bottom);
+  // keyboard-open shrinks to visualViewport. Pre-paint copy lives in web/index.html.
   useEffect(() => {
     const vv = window.visualViewport;
     const nav = window.navigator as Navigator & { standalone?: boolean };
@@ -1085,12 +1090,15 @@ export function App() {
       maxTouchPoints: nav.maxTouchPoints,
     };
     const iosStandalone = isIOSStandalone(probe);
+    const ipadStandalone = isIPadStandalone(probe);
     const iosTouch = isIOSTouchDevice(probe);
-    if (isIPadStandalone(probe)) {
-      document.documentElement.dataset.pwaTopRamp = 'true';
+    if (ipadStandalone) {
+      document.documentElement.dataset.ipadStandalone = 'true';
     } else {
+      delete document.documentElement.dataset.ipadStandalone;
       delete document.documentElement.dataset.pwaTopRamp;
     }
+    const safeAreaProbe = iosStandalone ? createSafeAreaTopProbe() : null;
     // Native-app long-press & text-selection hygiene (paired with global user-select: none in app.css):
     // suppress browser text-selection callouts & system context menus on chrome across ALL devices
     // (Android, iOS, PWA), while keeping native edit/paste menus working inside inputs & textareas.
@@ -1116,10 +1124,21 @@ export function App() {
     };
     let lastAppliedHeight = '';
     const syncViewportHeight = () => {
+      const safeTop = iosStandalone ? measureSafeAreaInsetTop(safeAreaProbe) : 0;
+      if (ipadStandalone) {
+        if (shouldReserveIPadTopRamp(probe, safeTop)) {
+          if (document.documentElement.dataset.pwaTopRamp !== 'true') {
+            document.documentElement.dataset.pwaTopRamp = 'true';
+          }
+        } else if (document.documentElement.dataset.pwaTopRamp) {
+          delete document.documentElement.dataset.pwaTopRamp;
+        }
+      }
       const next = resolveAppHeight({
         innerHeight: window.innerHeight,
         visualViewportHeight: vv ? vv.height : null,
         iosStandalone,
+        safeAreaInsetTop: safeTop,
       });
       if (next && next !== lastAppliedHeight) {
         lastAppliedHeight = next;
@@ -1175,6 +1194,7 @@ export function App() {
       }
     };
     syncViewportHeight();
+    const firstFrameSync = iosStandalone ? window.requestAnimationFrame(syncViewportHeight) : null;
     vv?.addEventListener('resize', syncViewportHeight);
     vv?.addEventListener('scroll', syncViewportHeight);
     window.addEventListener('resize', syncViewportHeight);
@@ -1184,6 +1204,8 @@ export function App() {
     window.addEventListener('focusin', onFocusActivity);
     window.addEventListener('focusout', onFocusActivity);
     return () => {
+      if (firstFrameSync !== null) window.cancelAnimationFrame(firstFrameSync);
+      safeAreaProbe?.remove();
       vv?.removeEventListener('resize', syncViewportHeight);
       vv?.removeEventListener('scroll', syncViewportHeight);
       window.removeEventListener('resize', syncViewportHeight);
@@ -2648,7 +2670,7 @@ export function App() {
           };
         });
       }}
-      onSendMessage={async ({ text, modelId, effort, permissionModeId, images, desktopImages, previewImages, previewVideos, clientMsgId, autoResume }) => {
+      onSendMessage={async ({ text, modelId, effort, permissionModeId, images, desktopImages, previewImages, previewVideos, previewFiles, clientMsgId, autoResume }) => {
         if (nav.view.kind !== 'chat') return;
         const sid = chatSid;
         detailRequestSeqRef.current++;
@@ -2690,9 +2712,18 @@ export function App() {
             sizeBytes: v.sizeBytes,
             durationSec: v.durationSec,
           })),
+          ...(previewFiles || []).map((f) => ({
+            kind: 'file' as const,
+            mimeType: f.mimeType || 'application/octet-stream',
+            name: f.name,
+            sizeBytes: f.sizeBytes,
+            sourcePath: f.desktopPath,
+          })),
         ];
         const hasOptimisticAttachments = optimisticAttachments.length > 0;
-        const hasAttachments = Boolean(images?.length || desktopImages?.length);
+        const hasAttachments = Boolean(
+          images?.length || desktopImages?.length || previewVideos?.length || previewFiles?.length
+        );
         const wasAlreadyRunning = Boolean(
           activeDetail?.summary.id === sid &&
             (activeDetail.summary.status === 'running' || activeDetail.summary.status === 'cancelling')
@@ -3111,6 +3142,14 @@ export function App() {
               durationSec: f.durationSec,
               sizeBytes: f.sizeBytes,
             }));
+          const previewFiles = readyFiles
+            .filter((f) => !(f.kind === 'video' || (f.mimeType || '').startsWith('video/')))
+            .map((f) => ({
+              name: f.name,
+              mimeType: f.mimeType,
+              sizeBytes: f.sizeBytes,
+              desktopPath: f.desktopPath,
+            }));
 
           const optimisticAttachments: NonNullable<ChatMessage['attachments']> = [
             ...initialImages.map((img) => ({
@@ -3127,6 +3166,13 @@ export function App() {
               sizeBytes: v.sizeBytes,
               durationSec: v.durationSec,
             })),
+            ...previewFiles.map((f) => ({
+              kind: 'file' as const,
+              mimeType: f.mimeType || 'application/octet-stream',
+              name: f.name,
+              sizeBytes: f.sizeBytes,
+              sourcePath: f.desktopPath,
+            })),
           ];
           const optimisticUserMsg: ChatMessage = {
             id: `opt-${createdAt}`,
@@ -3139,7 +3185,14 @@ export function App() {
           const projectOpt = snapshotRef.current?.agents[args.agent]?.projects.find(
             (p) => p.id === args.projectId
           );
-          const firstLine = (args.rawText.trim() || finalPrompt).split('\n')[0].trim();
+          const firstLine = (
+            args.rawText.trim() ||
+            normalizeUploadedMediaDisplayText(finalPrompt) ||
+            readyFiles[0]?.name ||
+            finalPrompt
+          )
+            .split('\n')[0]
+            .trim();
           const tempSummary: SessionSummary = {
             id: tempId,
             agent: args.agent,

@@ -1200,12 +1200,39 @@ const UPLOADED_IMAGE_MARKER_STRIP_RE = /\[Uploaded image saved at:\s*[^\]]+\]\s*
 const UPLOADED_VIDEO_MARKER_ONLY_RE = /\[已从手机上传视频到电脑本机:\s*"/;
 const UPLOADED_VIDEO_MARKER_RE = /\[已从手机上传视频到电脑本机:\s*"([^"]+)"(?:\s*\(([^)]*)\))?[^\]]*\]/g;
 const UPLOADED_VIDEO_MARKER_STRIP_RE = /\[已从手机上传视频到电脑本机:\s*"[^"]+"(?:\s*\([^)]*\))?[^\]]*\]\s*/g;
+const UPLOADED_FILE_MARKER_ONLY_RE = /\[已从手机上传文件到电脑本机:\s*"/;
+const UPLOADED_FILE_MARKER_RE = /\[已从手机上传文件到电脑本机:\s*"([^"]+)"(?:\s*\(([^)]*)\))?[^\]]*\]/g;
+const UPLOADED_FILE_MARKER_STRIP_RE = /\[已从手机上传文件到电脑本机:\s*"[^"]+"(?:\s*\([^)]*\))?[^\]]*\]\s*/g;
+const ATTACHED_LOCAL_FILE_ONLY_RE = /\[Attached local file:\s*[^\r\n\]]+\]\r?\n`{3,4}\r?\n/;
+const ATTACHED_LOCAL_FILE_BLOCK_RE =
+  /\[Attached local file:\s*([^\r\n\]]+?)(?:\s*\(([\d.]+\s*(?:B|KB|MB|GB))\))?\]\r?\n(`{3,4})(?:\r?\n[\s\S]*?)?\r?\n\3(?=\r?\n|$)\s*/g;
 
 export interface UploadedVideoRef {
   path: string;
   name: string;
   mimeType?: string;
   durationSec?: number;
+}
+
+export interface UploadedFileRef {
+  path?: string;
+  name: string;
+  mimeType?: string;
+  sizeBytes?: number;
+}
+
+function parseFormattedBytes(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const m = raw.trim().match(/^([\d.]+)\s*(B|KB|MB|GB)$/i);
+  if (!m) return undefined;
+  const val = Number(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return undefined;
+  const unit = m[2].toUpperCase();
+  if (unit === 'B') return Math.round(val);
+  if (unit === 'KB') return Math.round(val * 1024);
+  if (unit === 'MB') return Math.round(val * 1024 * 1024);
+  if (unit === 'GB') return Math.round(val * 1024 * 1024 * 1024);
+  return undefined;
 }
 
 /** Remove bridge-injected `[Uploaded image saved at: ...]` path markers from user text. */
@@ -1248,14 +1275,104 @@ export function stripUploadedVideoMarkers(text: string): string {
 }
 
 /**
- * Display text for a user bubble whose raw prompt may contain bridge-injected image path markers
- * or mobile-uploaded video path markers. Drops the synthetic image-only fallback prompt.
+ * Extract mobile-uploaded file markers (`[已从手机上传文件到电脑本机: "D:\...\doc.pdf" (227 KB, application/pdf) ...]`)
+ * and inline small text file attachments (`[Attached local file: note.txt (12 B)]\n```...```) in original order.
+ */
+export function extractUploadedFilesFromText(text: string): UploadedFileRef[] {
+  if (!text) return [];
+  const entries: Array<{ idx: number; ref: UploadedFileRef }> = [];
+  const seenPaths = new Set<string>();
+
+  const desktopRe = new RegExp(UPLOADED_FILE_MARKER_RE.source, 'gi');
+  let m: RegExpExecArray | null;
+  while ((m = desktopRe.exec(text)) !== null) {
+    const filePath = m[1].trim();
+    if (!filePath) continue;
+    const key = filePath.toLowerCase();
+    if (seenPaths.has(key)) continue;
+    seenPaths.add(key);
+    const meta = (m[2] || '').trim();
+    let mimeType: string | undefined;
+    let sizeBytes: number | undefined;
+    for (const part of meta.split(',').map((x) => x.trim()).filter(Boolean)) {
+      if (!mimeType && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(part)) {
+        mimeType = part.toLowerCase();
+      } else if (sizeBytes === undefined) {
+        const parsed = parseFormattedBytes(part);
+        if (parsed !== undefined) sizeBytes = parsed;
+      }
+    }
+    const base = basenameFromPath(filePath) || '文件';
+    const name = base.replace(/^\d{6}-[0-9a-f]{4}-/i, '') || base;
+    entries.push({ idx: m.index, ref: { path: filePath, name, mimeType, sizeBytes } });
+  }
+
+  const inlineRe = new RegExp(ATTACHED_LOCAL_FILE_BLOCK_RE.source, 'g');
+  while ((m = inlineRe.exec(text)) !== null) {
+    const rawName = (m[1] || '').trim();
+    if (!rawName) continue;
+    const sizeBytes = parseFormattedBytes(m[2]);
+    entries.push({
+      idx: m.index,
+      ref: { name: rawName, mimeType: 'text/plain', sizeBytes },
+    });
+  }
+
+  entries.sort((a, b) => a.idx - b.idx);
+  return entries.map((e) => e.ref);
+}
+
+export function stripUploadedFileMarkers(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(UPLOADED_FILE_MARKER_STRIP_RE, '')
+    .replace(ATTACHED_LOCAL_FILE_BLOCK_RE, '')
+    .trim();
+}
+
+/**
+ * Resolve attachments and display text for a user message, falling back to parsing embedded
+ * uploaded-file markers when the payload came from an older bridge or cached snapshot.
+ */
+export function resolveUserMessageAttachments(
+  msg: Pick<ChatMessage, 'role' | 'content' | 'attachments'>
+): { attachments: NonNullable<ChatMessage['attachments']>; displayContent: string } {
+  const base = msg.attachments || [];
+  if (msg.role !== 'user') return { attachments: base, displayContent: msg.content };
+  let merged = base;
+  if (!base.some((a) => a.kind === 'file')) {
+    const parsedFiles = extractUploadedFilesFromText(msg.content);
+    if (parsedFiles.length > 0) {
+      merged = [
+        ...base,
+        ...parsedFiles.map((ref) => ({
+          kind: 'file' as const,
+          mimeType: ref.mimeType || 'application/octet-stream',
+          name: ref.name,
+          ...(ref.sizeBytes ? { sizeBytes: ref.sizeBytes } : {}),
+          ...(ref.path ? { sourcePath: ref.path } : {}),
+        })),
+      ];
+    }
+  }
+  const displayContent = merged.length > 0 ? normalizeUploadedMediaDisplayText(msg.content) : msg.content;
+  return { attachments: merged, displayContent };
+}
+
+/**
+ * Display text for a user bubble whose raw prompt may contain bridge-injected image path markers,
+ * mobile-uploaded video path markers, or mobile-uploaded file markers. Drops the synthetic
+ * image-only fallback prompt.
  */
 export function normalizeUploadedMediaDisplayText(text: string): string {
   if (!text) return '';
-  const hasMarker = UPLOADED_IMAGE_MARKER_ONLY_RE.test(text) || UPLOADED_VIDEO_MARKER_ONLY_RE.test(text);
+  const hasMarker =
+    UPLOADED_IMAGE_MARKER_ONLY_RE.test(text) ||
+    UPLOADED_VIDEO_MARKER_ONLY_RE.test(text) ||
+    UPLOADED_FILE_MARKER_ONLY_RE.test(text) ||
+    ATTACHED_LOCAL_FILE_ONLY_RE.test(text);
   if (!hasMarker) return text.trim();
-  const stripped = stripUploadedVideoMarkers(stripUploadedImageMarkers(text));
+  const stripped = stripUploadedFileMarkers(stripUploadedVideoMarkers(stripUploadedImageMarkers(text)));
   return stripped === CLAUDE_IMAGE_ONLY_PROMPT ? '' : stripped;
 }
 

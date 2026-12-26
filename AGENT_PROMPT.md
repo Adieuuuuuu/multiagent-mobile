@@ -8,7 +8,7 @@
 
 在用户自己的电脑上，把这套 MultiAgent Mobile PWA 安装并跑起来，部署到用户自己的 Cloudflare 账号（除非用户选择先本地试用），连接用户本机的 Antigravity / Claude Code Desktop (3p) / Codex Desktop 桌面端，最后交付可安装到手机的 HTTPS 地址、配对链接和登录口令。
 
-**核心原则：前端壳子已经是成品，不要重写。** 你只做环境核对、后端口令/域名/桌面端路径配置、安装启动与验收，以及确有必要的小范围兼容修复。不要用 AI 重新生成页面、组件或样式；不要改黑白单色视觉、布局、交互和 PWA 规则。
+**核心原则：前端壳子已经是成品，也是本仓库最有价值的复用资产，不要重写。** 页面、组件、样式、Agent Logo、PWA 图标、模型厂商 Logo、文件类型 SVG 与多端布局都在 `web/` 中直接可用（见 `docs/SHOWCASE.md`）；你只做环境核对、后端口令/域名/桌面端路径配置、安装启动与验收，以及确有必要的小范围兼容修复。不要用 AI 重新生成页面、组件或样式；不要改黑白单色视觉、布局、交互和 PWA 规则。Cloudflare 控制台、R2、域名/DNS 等界面配置优先用 Computer Use / 浏览器自动化完成，尽量减少用户手工操作。
 
 ---
 
@@ -18,8 +18,9 @@
 
 1. `README.md`
 2. `AGENTS.md`（工程、前端、三端与安全红线）
-3. `docs/SETUP.md`、`docs/DEPLOYMENT.md`、`docs/ADAPTERS.md`
-4. `docs/ARCHITECTURE.md`、`docs/UX-BASELINES.md`
+3. `docs/SHOWCASE.md`（前端设计资产总览：页面、多端布局、Logo/图标/文件类型符号；先看清哪些东西不要重写）
+4. `docs/SETUP.md`、`docs/DEPLOYMENT.md`、`docs/ADAPTERS.md`
+5. `docs/ARCHITECTURE.md`、`docs/UX-BASELINES.md`
 5. `package.json`、`wrangler.jsonc`、`.dev.vars.example`、`bridge/.env.example`
 
 然后检查本机环境并把发现简要告诉用户：
@@ -128,7 +129,7 @@ npx wrangler secret list --name multiagent-mobile
 curl.exe -s https://<你的域名>/api/health          # 200，ok:true，service:"multiagent-mobile"
 curl.exe -s -o NUL -w "%{http_code}" https://<你的域名>/api/state   # 未登录应为 401
 curl.exe -s -o NUL -w "%{http_code}" https://<你的域名>/manifest.webmanifest   # 200
-curl.exe -s -o NUL -w "%{http_code}" https://<你的域名>/sw.js                  # 200，含 multiagent-mobile-v56
+curl.exe -s -o NUL -w "%{http_code}" https://<你的域名>/sw.js                  # 200，含 multiagent-mobile-v59
 ```
 
 （若你修改了前端构建或 SW 版本号，以实际构建结果为准。）

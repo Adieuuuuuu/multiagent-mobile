@@ -1,6 +1,26 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatBytes } from '@shared/format';
 import { usePresence } from '../hooks/usePresence';
+import {
+  clampNumber,
+  clampOffset,
+  computeContainedSize,
+  computePinchTransform,
+  IDENTITY_TRANSFORM,
+  isDoubleTap,
+  isZoomedTransform,
+  MAX_ZOOM_SCALE,
+  MIN_ZOOM_SCALE,
+  settleTransform,
+  TAP_MAX_DURATION_MS,
+  TAP_MAX_MOVE_PX,
+  toggleDoubleTapZoom,
+  zoomAtPoint,
+  ZOOMED_EPSILON,
+  type StageGeometry,
+  type TapRecord,
+  type ZoomTransform,
+} from '../lightbox-zoom';
 import { IconBack, IconChevron, IconDownload, IconShare } from './BrandIcons';
 
 export interface LightboxImage {
@@ -18,8 +38,33 @@ interface ImageLightboxProps {
   onNotify?: (msg: string) => void;
 }
 
+type TouchGestureState =
+  | { kind: 'none' }
+  | {
+      kind: 'single';
+      startX: number;
+      startY: number;
+      startTime: number;
+      startTx: number;
+      startTy: number;
+      moved: boolean;
+      panning: boolean;
+      hadMultiTouch: boolean;
+    }
+  | {
+      kind: 'pinch';
+      startDist: number;
+      startMidX: number;
+      startMidY: number;
+      startTransform: ZoomTransform;
+    };
+
 const SAFE_IMAGE_SRC_RE =
   /^(?:data:image\/(png|jpeg|jpg|webp|gif|avif|bmp);base64,[A-Za-z0-9+/=\s]+|\/api\/media\/m_[0-9a-f]{12,24}(?:\?thumb=1)?|https:\/\/[^\s"'<>]+)$/i;
+
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest('button, a'));
+}
 
 export function ImageLightbox(props: ImageLightboxProps) {
   const { image, gallery, initialIndex = 0 } = props;
@@ -51,14 +96,58 @@ function LightboxContent({
   const validGallery = (gallery || []).filter((g) => SAFE_IMAGE_SRC_RE.test(g.dataUrl));
   const useGallery = validGallery.length > 0 && Boolean(image);
   const [activeIdx, setActiveIdx] = useState(initialIndex);
-  const [zoomed, setZoomed] = useState(false);
+  const [transform, setTransform] = useState<ZoomTransform>(() => ({ ...IDENTITY_TRANSFORM }));
+  const [animating, setAnimating] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
-  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const transformRef = useRef<ZoomTransform>({ ...IDENTITY_TRANSFORM });
+  const gestureRef = useRef<TouchGestureState>({ kind: 'none' });
+  const lastTapRef = useRef<TapRecord | null>(null);
+  const lastTouchEndMsRef = useRef(0);
+  const mouseDragRef = useRef<{ startX: number; startY: number; startTx: number; startTy: number } | null>(null);
+
+  const applyTransform = useCallback((next: ZoomTransform, withAnimation: boolean) => {
+    transformRef.current = next;
+    setAnimating(withAnimation);
+    setTransform(next);
+  }, []);
+
+  const resetTransform = useCallback(() => {
+    gestureRef.current = { kind: 'none' };
+    lastTapRef.current = null;
+    mouseDragRef.current = null;
+    setDragging(false);
+    applyTransform({ ...IDENTITY_TRANSFORM }, false);
+  }, [applyTransform]);
+
+  const getGeometry = useCallback((): StageGeometry => {
+    const stageEl = stageRef.current;
+    const imgEl = imgRef.current;
+    const stageRect = stageEl?.getBoundingClientRect();
+    const stageWidth = stageRect?.width || window.innerWidth || 1;
+    const stageHeight = stageRect?.height || window.innerHeight || 1;
+    const stageCenterX = stageRect ? stageRect.left + stageRect.width / 2 : stageWidth / 2;
+    const stageCenterY = stageRect ? stageRect.top + stageRect.height / 2 : stageHeight / 2;
+    const rawW = imgEl?.offsetWidth || stageWidth;
+    const rawH = imgEl?.offsetHeight || stageHeight;
+    const contained = computeContainedSize(rawW, rawH, imgEl?.naturalWidth || 0, imgEl?.naturalHeight || 0);
+    return {
+      stageWidth,
+      stageHeight,
+      stageCenterX,
+      stageCenterY,
+      baseWidth: contained.width || rawW,
+      baseHeight: contained.height || rawH,
+    };
+  }, []);
 
   useEffect(() => {
     setActiveIdx(Math.max(0, Math.min(initialIndex, Math.max(0, validGallery.length - 1))));
-    setZoomed(false);
-  }, [initialIndex, image?.dataUrl, validGallery.length]);
+    resetTransform();
+  }, [initialIndex, image?.dataUrl, validGallery.length, resetTransform]);
 
   const currentImage = useGallery ? validGallery[activeIdx] || validGallery[0] : image;
   const safeDataUrl = currentImage && SAFE_IMAGE_SRC_RE.test(currentImage.dataUrl) ? currentImage.dataUrl : null;
@@ -66,11 +155,270 @@ function LightboxContent({
 
   const canPrev = useGallery && activeIdx > 0;
   const canNext = useGallery && activeIdx < validGallery.length - 1;
+  const zoomed = isZoomedTransform(transform);
+
+  const galleryNavRef = useRef({ useGallery, canPrev, canNext, galleryLen: validGallery.length });
+  galleryNavRef.current = { useGallery, canPrev, canNext, galleryLen: validGallery.length };
 
   useEffect(() => {
-    setZoomed(false);
+    resetTransform();
     setImgLoaded(Boolean(safeDataUrl?.startsWith('data:')));
-  }, [safeDataUrl]);
+  }, [safeDataUrl, resetTransform]);
+
+  // Re-clamp pan bounds when the viewport resizes or rotates while zoomed.
+  useEffect(() => {
+    if (!safeDataUrl) return;
+    const onResize = () => {
+      if (!isZoomedTransform(transformRef.current)) return;
+      applyTransform(settleTransform(transformRef.current, getGeometry()), false);
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [safeDataUrl, applyTransform, getGeometry]);
+
+  // Native non-passive touch / WebKit gesture / wheel listeners on the stage:
+  // - Single tap: intentionally no-op (no zoom, no close).
+  // - Double tap: toggle zoom (2.5x around tap point <-> 1x).
+  // - Two-finger pinch: continuous scale & pan around finger midpoint, snapping cleanly on release.
+  // - Single-finger drag: pan when zoomed, prev/next gallery swipe when unzoomed.
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    if (!stageEl || !safeDataUrl) return;
+
+    const startPinchFromTouches = (touches: TouchList) => {
+      const t0 = touches[0];
+      const t1 = touches[1];
+      const startDist = Math.max(1, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+      gestureRef.current = {
+        kind: 'pinch',
+        startDist,
+        startMidX: (t0.clientX + t1.clientX) / 2,
+        startMidY: (t0.clientY + t1.clientY) / 2,
+        startTransform: { ...transformRef.current },
+      };
+      lastTapRef.current = null;
+      setAnimating(false);
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (isInteractiveTarget(e.target)) return;
+      if (e.touches.length >= 2) {
+        e.preventDefault();
+        startPinchFromTouches(e.touches);
+        return;
+      }
+      if (e.touches.length === 1) {
+        const t = e.touches[0];
+        const cur = transformRef.current;
+        setAnimating(false);
+        gestureRef.current = {
+          kind: 'single',
+          startX: t.clientX,
+          startY: t.clientY,
+          startTime: Date.now(),
+          startTx: cur.tx,
+          startTy: cur.ty,
+          moved: false,
+          panning: isZoomedTransform(cur),
+          hadMultiTouch: false,
+        };
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      const g = gestureRef.current;
+      if (g.kind === 'none') return;
+
+      if (e.touches.length >= 2) {
+        e.preventDefault();
+        if (g.kind !== 'pinch') {
+          startPinchFromTouches(e.touches);
+          return;
+        }
+        const t0 = e.touches[0];
+        const t1 = e.touches[1];
+        const currDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+        const currMidX = (t0.clientX + t1.clientX) / 2;
+        const currMidY = (t0.clientY + t1.clientY) / 2;
+        const next = computePinchTransform(
+          g.startTransform,
+          g.startMidX,
+          g.startMidY,
+          g.startDist,
+          currMidX,
+          currMidY,
+          currDist,
+          getGeometry()
+        );
+        applyTransform(next, false);
+        return;
+      }
+
+      if (g.kind === 'single' && e.touches.length === 1) {
+        const t = e.touches[0];
+        const dx = t.clientX - g.startX;
+        const dy = t.clientY - g.startY;
+        if (!g.moved && Math.hypot(dx, dy) > TAP_MAX_MOVE_PX) {
+          g.moved = true;
+          lastTapRef.current = null;
+        }
+        if (g.panning) {
+          e.preventDefault();
+          const cur = transformRef.current;
+          const clamped = clampOffset(g.startTx + dx, g.startTy + dy, cur.scale, getGeometry());
+          applyTransform({ scale: cur.scale, tx: clamped.tx, ty: clamped.ty }, false);
+        } else if (g.moved) {
+          e.preventDefault();
+        }
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      lastTouchEndMsRef.current = Date.now();
+      const g = gestureRef.current;
+      if (g.kind === 'none') return;
+
+      if (g.kind === 'pinch') {
+        if (e.touches.length >= 2) {
+          startPinchFromTouches(e.touches);
+          return;
+        }
+        if (e.touches.length === 1) {
+          const remaining = e.touches[0];
+          const cur = transformRef.current;
+          const zoomedNow = isZoomedTransform(cur);
+          gestureRef.current = {
+            kind: 'single',
+            startX: remaining.clientX,
+            startY: remaining.clientY,
+            startTime: Date.now(),
+            startTx: cur.tx,
+            startTy: cur.ty,
+            moved: true,
+            panning: zoomedNow,
+            hadMultiTouch: true,
+          };
+          return;
+        }
+        gestureRef.current = { kind: 'none' };
+        const settled = settleTransform(transformRef.current, getGeometry());
+        applyTransform(settled, true);
+        return;
+      }
+
+      if (e.touches.length > 0) return;
+      gestureRef.current = { kind: 'none' };
+
+      if (e.type === 'touchcancel') {
+        applyTransform(settleTransform(transformRef.current, getGeometry()), true);
+        return;
+      }
+
+      if (g.hadMultiTouch) {
+        applyTransform(settleTransform(transformRef.current, getGeometry()), true);
+        return;
+      }
+
+      const touch = e.changedTouches[0];
+      if (!touch) return;
+      const dx = touch.clientX - g.startX;
+      const dy = touch.clientY - g.startY;
+      const dist = Math.hypot(dx, dy);
+      const elapsed = Date.now() - g.startTime;
+
+      if (!g.moved && dist <= TAP_MAX_MOVE_PX && elapsed <= TAP_MAX_DURATION_MS) {
+        const now = Date.now();
+        const currTap: TapRecord = { time: now, x: touch.clientX, y: touch.clientY };
+        if (isDoubleTap(lastTapRef.current, currTap)) {
+          lastTapRef.current = null;
+          e.preventDefault();
+          const next = toggleDoubleTapZoom(transformRef.current, touch.clientX, touch.clientY, getGeometry());
+          applyTransform(next, true);
+        } else {
+          // Single tap: record timestamp/position for potential double-tap, otherwise do nothing.
+          lastTapRef.current = currTap;
+        }
+        return;
+      }
+
+      const nav = galleryNavRef.current;
+      if (!g.panning && !isZoomedTransform(transformRef.current) && nav.useGallery) {
+        if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+          if (dx < 0 && nav.canNext) setActiveIdx((i) => Math.min(nav.galleryLen - 1, i + 1));
+          else if (dx > 0 && nav.canPrev) setActiveIdx((i) => Math.max(0, i - 1));
+        }
+        return;
+      }
+
+      if (g.panning) {
+        applyTransform(settleTransform(transformRef.current, getGeometry()), true);
+      }
+    };
+
+    // Block WebKit proprietary page pinch-zoom inside the lightbox on iOS / iPadOS.
+    const preventWebKitGesture = (e: Event) => {
+      e.preventDefault();
+    };
+
+    // Support trackpad pinch (ctrlKey/metaKey + wheel) on desktop / iPad trackpad.
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const cur = transformRef.current;
+      const factor = Math.exp(-e.deltaY * 0.01);
+      const nextScale = clampNumber(cur.scale * factor, MIN_ZOOM_SCALE, MAX_ZOOM_SCALE);
+      const next =
+        nextScale <= ZOOMED_EPSILON
+          ? { ...IDENTITY_TRANSFORM }
+          : zoomAtPoint(cur, nextScale, e.clientX, e.clientY, getGeometry(), { clampBounds: true });
+      applyTransform(next, false);
+    };
+
+    stageEl.addEventListener('touchstart', onTouchStart, { passive: false });
+    stageEl.addEventListener('touchmove', onTouchMove, { passive: false });
+    stageEl.addEventListener('touchend', onTouchEnd, { passive: false });
+    stageEl.addEventListener('touchcancel', onTouchEnd, { passive: false });
+    stageEl.addEventListener('gesturestart', preventWebKitGesture, { passive: false });
+    stageEl.addEventListener('gesturechange', preventWebKitGesture, { passive: false });
+    stageEl.addEventListener('wheel', onWheel, { passive: false });
+
+    return () => {
+      stageEl.removeEventListener('touchstart', onTouchStart);
+      stageEl.removeEventListener('touchmove', onTouchMove);
+      stageEl.removeEventListener('touchend', onTouchEnd);
+      stageEl.removeEventListener('touchcancel', onTouchEnd);
+      stageEl.removeEventListener('gesturestart', preventWebKitGesture);
+      stageEl.removeEventListener('gesturechange', preventWebKitGesture);
+      stageEl.removeEventListener('wheel', onWheel);
+    };
+  }, [safeDataUrl, applyTransform, getGeometry]);
+
+  // Desktop mouse drag panning while zoomed.
+  useEffect(() => {
+    if (!dragging) return;
+    const onMouseMove = (e: MouseEvent) => {
+      const drag = mouseDragRef.current;
+      if (!drag) return;
+      const cur = transformRef.current;
+      const clamped = clampOffset(
+        drag.startTx + (e.clientX - drag.startX),
+        drag.startTy + (e.clientY - drag.startY),
+        cur.scale,
+        getGeometry()
+      );
+      applyTransform({ scale: cur.scale, tx: clamped.tx, ty: clamped.ty }, false);
+    };
+    const onMouseUp = () => {
+      mouseDragRef.current = null;
+      setDragging(false);
+    };
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+  }, [dragging, applyTransform, getGeometry]);
 
   useEffect(() => {
     if (!safeDataUrl) return;
@@ -159,24 +507,27 @@ function LightboxContent({
       </div>
 
       <div
+        ref={stageRef}
         className={`lightbox-stage ${zoomed ? 'zoomed' : ''}`}
-        onClick={(e) => {
-          if (e.target === e.currentTarget) onClose();
+        data-testid="lightbox-stage"
+        onDoubleClick={(e) => {
+          if (isInteractiveTarget(e.target)) return;
+          if (Date.now() - lastTouchEndMsRef.current < 500) return;
+          const next = toggleDoubleTapZoom(transformRef.current, e.clientX, e.clientY, getGeometry());
+          applyTransform(next, true);
         }}
-        onTouchStart={(e) => {
-          if (zoomed || e.touches.length !== 1 || !useGallery) return;
-          touchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
-        }}
-        onTouchEnd={(e) => {
-          const start = touchStartRef.current;
-          touchStartRef.current = null;
-          if (!start || zoomed || !useGallery || e.changedTouches.length === 0) return;
-          const dx = e.changedTouches[0].clientX - start.x;
-          const dy = e.changedTouches[0].clientY - start.y;
-          if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.2) {
-            if (dx < 0 && canNext) setActiveIdx((i) => i + 1);
-            else if (dx > 0 && canPrev) setActiveIdx((i) => i - 1);
-          }
+        onMouseDown={(e) => {
+          if (e.button !== 0 || isInteractiveTarget(e.target)) return;
+          if (!isZoomedTransform(transformRef.current)) return;
+          e.preventDefault();
+          mouseDragRef.current = {
+            startX: e.clientX,
+            startY: e.clientY,
+            startTx: transformRef.current.tx,
+            startTy: transformRef.current.ty,
+          };
+          setAnimating(false);
+          setDragging(true);
         }}
       >
         {canPrev && (
@@ -200,14 +551,19 @@ function LightboxContent({
         )}
 
         <img
+          ref={imgRef}
           src={safeDataUrl}
           alt={fileName}
+          draggable={false}
           referrerPolicy="no-referrer"
-          className={`lightbox-img ${zoomed ? 'zoomed' : ''}`}
-          style={{ opacity: imgLoaded ? 1 : 0.01 }}
+          className={`lightbox-img ${zoomed ? 'zoomed' : ''} ${animating ? 'is-animating' : ''} ${dragging ? 'is-dragging' : ''}`}
+          data-zoom-scale={transform.scale.toFixed(2)}
+          style={{
+            opacity: imgLoaded ? 1 : 0.01,
+            transform: `translate3d(${transform.tx}px, ${transform.ty}px, 0) scale(${transform.scale})`,
+          }}
           onLoad={() => setImgLoaded(true)}
           onError={() => setImgLoaded(true)}
-          onClick={() => setZoomed((z) => !z)}
         />
 
         {canNext && (

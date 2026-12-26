@@ -1603,7 +1603,7 @@ export class HubBridgeClient {
       fold: lastMsg?.workedForFold ? 1 : 0,
       att:
         lastMsg?.attachments
-          ?.map((a) => `${a.mediaId || a.thumbUrl || a.fullUrl || ''}:${a.name || ''}:${a.kind}`)
+          ?.map((a) => `${a.mediaId || a.thumbUrl || a.fullUrl || a.sourcePath || ''}:${a.name || ''}:${a.kind}`)
           .join('|') || '',
       deliv:
         lastMsg?.deliverables
