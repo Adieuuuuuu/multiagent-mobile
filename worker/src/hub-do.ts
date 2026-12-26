@@ -27,7 +27,23 @@ const STORAGE_SNAPSHOT_PERSIST_AT_KEY = 'last_snapshot_persist_at_v1';
 const STORAGE_PUSH_SUBS_KEY = 'push_subs_v1';
 const STORAGE_PUSH_DIAG_KEY = 'push_diag_v1';
 const STORAGE_BRIDGE_WAKE_KEY = 'bridge_wake_v1';
+const STORAGE_RATE_LIMIT_KEY = 'auth_rate_limit_v1';
 const MAX_MULTI_SUBSCRIBED_SESSIONS = 16;
+
+const IP_FAIL_LIMIT = 8;
+const IP_WINDOW_MS = 15 * 60 * 1000;
+const GLOBAL_FAIL_SOFT_LIMIT = 20;
+const GLOBAL_FAIL_HARD_LIMIT = 40;
+const GLOBAL_WINDOW_MS = 60 * 60 * 1000;
+const GLOBAL_SOFT_LOCK_MS = 15 * 60 * 1000;
+const GLOBAL_HARD_LOCK_MS = 60 * 60 * 1000;
+
+interface PersistedRateLimitState {
+  ips: Record<string, { count: number; resetAt: number }>;
+  globalCount: number;
+  globalWindowResetAt: number;
+  globalLockedUntil: number;
+}
 
 interface ClientMeta {
   subscribedSessionId: string | null;
@@ -112,6 +128,9 @@ export class RelayHub {
   private lastRequestSnapshotAt = 0;
   private closedSockets = new WeakSet<WebSocket>();
   private rateLimitMap = new Map<string, { count: number; resetAt: number }>();
+  private globalAuthFailCount = 0;
+  private globalAuthWindowResetAt = 0;
+  private globalAuthLockedUntil = 0;
   private pushSubs: StoredPushSubscription[] = [];
   private pushDiag: PushDiagEntry[] = [];
   private sentAlertIds = new Set<string>();
@@ -121,13 +140,14 @@ export class RelayHub {
   private async ensureLoaded(): Promise<void> {
     if (!this.initPromise) {
       this.initPromise = (async () => {
-        const [snap, cachedAt, persistAt, subs, diag, bridgeWake] = await Promise.all([
+        const [snap, cachedAt, persistAt, subs, diag, bridgeWake, rateLimit] = await Promise.all([
           this.state.storage.get<HostSnapshot>(STORAGE_SNAPSHOT_KEY),
           this.state.storage.get<number>(STORAGE_CACHED_AT_KEY),
           this.state.storage.get<number>(STORAGE_SNAPSHOT_PERSIST_AT_KEY),
           this.state.storage.get<StoredPushSubscription[]>(STORAGE_PUSH_SUBS_KEY),
           this.state.storage.get<PushDiagEntry[]>(STORAGE_PUSH_DIAG_KEY),
           this.state.storage.get<{ deadlineAt?: number }>(STORAGE_BRIDGE_WAKE_KEY),
+          this.state.storage.get<PersistedRateLimitState>(STORAGE_RATE_LIMIT_KEY),
         ]);
         if (snap && !this.snapshot) this.snapshot = snap;
         if (typeof cachedAt === 'number' && !this.cachedAt) this.cachedAt = cachedAt;
@@ -135,6 +155,23 @@ export class RelayHub {
         else if (typeof cachedAt === 'number') this.lastSnapshotPersistAt = Math.max(this.lastSnapshotPersistAt, cachedAt);
         if (Array.isArray(subs)) this.pushSubs = subs;
         if (Array.isArray(diag)) this.pushDiag = diag;
+        if (rateLimit && typeof rateLimit === 'object') {
+          const now = Date.now();
+          if (rateLimit.ips && typeof rateLimit.ips === 'object') {
+            for (const [ip, rec] of Object.entries(rateLimit.ips)) {
+              if (rec && typeof rec.count === 'number' && typeof rec.resetAt === 'number' && rec.resetAt > now) {
+                this.rateLimitMap.set(ip, { count: rec.count, resetAt: rec.resetAt });
+              }
+            }
+          }
+          if (typeof rateLimit.globalWindowResetAt === 'number' && rateLimit.globalWindowResetAt > now) {
+            this.globalAuthFailCount = typeof rateLimit.globalCount === 'number' ? rateLimit.globalCount : 0;
+            this.globalAuthWindowResetAt = rateLimit.globalWindowResetAt;
+          }
+          if (typeof rateLimit.globalLockedUntil === 'number' && rateLimit.globalLockedUntil > now) {
+            this.globalAuthLockedUntil = rateLimit.globalLockedUntil;
+          }
+        }
         // After a hibernation wake, websocket objects are re-provided by the runtime with their
         // attachments; recover the bridge socket + last snapshot as fresh so requests don't see offline.
         if (!this.bridgeWs) {
@@ -892,36 +929,86 @@ export class RelayHub {
     }
   }
 
-  private checkRateLimit(ip: string): { allowed: boolean; retryAfterSec?: number } {
-    const now = Date.now();
+  private async persistRateLimitState(now = Date.now()): Promise<void> {
+    const ips: Record<string, { count: number; resetAt: number }> = {};
+    let kept = 0;
+    for (const [k, v] of this.rateLimitMap.entries()) {
+      if (now >= v.resetAt) {
+        this.rateLimitMap.delete(k);
+        continue;
+      }
+      if (kept < 100) {
+        ips[k] = v;
+        kept += 1;
+      }
+    }
+    const payload: PersistedRateLimitState = {
+      ips,
+      globalCount: now < this.globalAuthWindowResetAt ? this.globalAuthFailCount : 0,
+      globalWindowResetAt: now < this.globalAuthWindowResetAt ? this.globalAuthWindowResetAt : 0,
+      globalLockedUntil: now < this.globalAuthLockedUntil ? this.globalAuthLockedUntil : 0,
+    };
+    try {
+      await this.state.storage.put(STORAGE_RATE_LIMIT_KEY, payload);
+    } catch {}
+  }
+
+  private checkRateLimit(ip: string, now = Date.now()): { allowed: boolean; retryAfterSec?: number; scope?: 'ip' | 'global' } {
     if (this.rateLimitMap.size > 200) {
       for (const [k, v] of this.rateLimitMap.entries()) {
         if (now >= v.resetAt) this.rateLimitMap.delete(k);
       }
+    }
+    if (this.globalAuthLockedUntil > now) {
+      return {
+        allowed: false,
+        retryAfterSec: Math.ceil((this.globalAuthLockedUntil - now) / 1000),
+        scope: 'global',
+      };
     }
     const rec = this.rateLimitMap.get(ip);
     if (!rec || now >= rec.resetAt) {
       if (rec) this.rateLimitMap.delete(ip);
       return { allowed: true };
     }
-    if (rec.count >= 12) {
-      return { allowed: false, retryAfterSec: Math.ceil((rec.resetAt - now) / 1000) };
+    if (rec.count >= IP_FAIL_LIMIT) {
+      return { allowed: false, retryAfterSec: Math.ceil((rec.resetAt - now) / 1000), scope: 'ip' };
     }
     return { allowed: true };
   }
 
-  private recordFailedAuth(ip: string): void {
-    const now = Date.now();
+  private async recordFailedAuth(ip: string, now = Date.now()): Promise<void> {
     const rec = this.rateLimitMap.get(ip);
     if (!rec || now >= rec.resetAt) {
-      this.rateLimitMap.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
+      this.rateLimitMap.set(ip, { count: 1, resetAt: now + IP_WINDOW_MS });
     } else {
       rec.count += 1;
     }
+    if (now >= this.globalAuthWindowResetAt) {
+      this.globalAuthFailCount = 1;
+      this.globalAuthWindowResetAt = now + GLOBAL_WINDOW_MS;
+    } else {
+      this.globalAuthFailCount += 1;
+    }
+    if (this.globalAuthFailCount >= GLOBAL_FAIL_HARD_LIMIT) {
+      this.globalAuthLockedUntil = Math.max(this.globalAuthLockedUntil, now + GLOBAL_HARD_LOCK_MS);
+    } else if (this.globalAuthFailCount >= GLOBAL_FAIL_SOFT_LIMIT) {
+      this.globalAuthLockedUntil = Math.max(this.globalAuthLockedUntil, now + GLOBAL_SOFT_LOCK_MS);
+    }
+    await this.persistRateLimitState(now);
   }
 
-  private clearAuthFailure(ip: string): void {
-    this.rateLimitMap.delete(ip);
+  private async clearAuthFailure(ip: string): Promise<void> {
+    const hadAny =
+      this.rateLimitMap.delete(ip) ||
+      this.globalAuthFailCount > 0 ||
+      this.globalAuthLockedUntil > 0;
+    this.globalAuthFailCount = 0;
+    this.globalAuthWindowResetAt = 0;
+    this.globalAuthLockedUntil = 0;
+    if (hadAny) {
+      await this.persistRateLimitState();
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -935,12 +1022,12 @@ export class RelayHub {
     }
     if (url.pathname === '/internal/rate-limit/fail' && request.method === 'POST') {
       const { ip } = (await request.json()) as { ip: string };
-      this.recordFailedAuth(ip || 'unknown');
+      await this.recordFailedAuth(ip || 'unknown');
       return Response.json({ ok: true });
     }
     if (url.pathname === '/internal/rate-limit/clear' && request.method === 'POST') {
       const { ip } = (await request.json()) as { ip: string };
-      this.clearAuthFailure(ip || 'unknown');
+      await this.clearAuthFailure(ip || 'unknown');
       return Response.json({ ok: true });
     }
 

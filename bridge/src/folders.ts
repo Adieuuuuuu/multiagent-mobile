@@ -6,6 +6,60 @@ import type { FolderEntry, FolderListing } from '../../shared/protocol.js';
 const MAX_FOLDERS = 500;
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 
+const BLOCKED_FOLDER_SEGMENTS = new Set([
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.kube',
+  '.docker',
+  '.azure',
+  '.gcloud',
+  'appdata',
+  'programdata',
+  'system volume information',
+  '$recycle.bin',
+  'windows',
+  'windows.old',
+  'program files',
+  'program files (x86)',
+  'recovery',
+  'inetpub',
+  'boot',
+  'msocache',
+  'perflogs',
+  'config.msi',
+  '$winreagent',
+  'efi',
+]);
+
+/**
+ * Prevent browsing into or creating directories inside OS/system/credential directories
+ * (while keeping user drives, home subfolders, project folders, and os.tmpdir accessible).
+ */
+export function isBlockedFolderPath(dirPath: string): boolean {
+  let resolved = path.resolve(dirPath);
+  try {
+    resolved = fs.realpathSync(resolved);
+  } catch {}
+  const lower = resolved.toLowerCase().replace(/[\\/]+$/, '');
+  const tmpRoot = path.resolve(os.tmpdir()).toLowerCase().replace(/[\\/]+$/, '');
+  if (lower === tmpRoot || lower.startsWith(`${tmpRoot}${path.sep}`)) return false;
+  const segments = lower.split(/[\\/]+/).filter(Boolean);
+  if (segments.some((s) => BLOCKED_FOLDER_SEGMENTS.has(s))) return true;
+  const home = path.resolve(os.homedir()).toLowerCase().replace(/[\\/]+$/, '');
+  const usersRoot = path.dirname(home);
+  if (
+    usersRoot &&
+    usersRoot !== path.dirname(usersRoot) &&
+    lower.startsWith(`${usersRoot}${path.sep}`) &&
+    lower !== home &&
+    !lower.startsWith(`${home}${path.sep}`)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /** Resolve the shared default root for new cross-agent projects without touching the filesystem. */
 export function resolveDefaultProjectsRoot(): string {
   const override = process.env.MULTIAGENT_PROJECTS_ROOT?.trim();
@@ -97,6 +151,9 @@ export function listDesktopFolders(opts: { path?: string; showHidden?: boolean }
   }
 
   const dir = normalizeExistingFolderPath(raw);
+  if (isBlockedFolderPath(dir)) {
+    throw new Error('出于安全策略，不允许远程浏览系统或敏感目录');
+  }
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -108,16 +165,18 @@ export function listDesktopFolders(opts: { path?: string; showHidden?: boolean }
   for (const ent of entries) {
     const name = ent.name;
     if (!showHidden && name.startsWith('.')) continue;
+    const fullPath = path.join(dir, name);
     let isDir = ent.isDirectory();
     if (!isDir && ent.isSymbolicLink()) {
       try {
-        isDir = fs.statSync(path.join(dir, name)).isDirectory();
+        isDir = fs.statSync(fullPath).isDirectory();
       } catch {
         isDir = false;
       }
     }
     if (!isDir) continue;
-    folders.push({ name, path: path.join(dir, name), ...(name.startsWith('.') ? { hidden: true } : {}) });
+    if (isBlockedFolderPath(fullPath)) continue;
+    folders.push({ name, path: fullPath, ...(name.startsWith('.') ? { hidden: true } : {}) });
   }
   folders.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
   const truncated = folders.length > MAX_FOLDERS;
@@ -129,8 +188,14 @@ export function listDesktopFolders(opts: { path?: string; showHidden?: boolean }
 
 export function createDesktopFolder(input: { parentPath: string; name: string }): FolderEntry {
   const parent = normalizeExistingFolderPath(input.parentPath);
+  if (isBlockedFolderPath(parent)) {
+    throw new Error('出于安全策略，不允许在系统或敏感目录中新建文件夹');
+  }
   const name = validateFolderName(input.name);
   const target = path.join(parent, name);
+  if (isBlockedFolderPath(target)) {
+    throw new Error('出于安全策略，不允许创建该名称的敏感目录');
+  }
   if (fs.existsSync(target)) throw new Error('同名文件夹已存在');
   try {
     fs.mkdirSync(target);

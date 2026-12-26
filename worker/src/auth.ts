@@ -68,6 +68,24 @@ export async function verifyPairingToken(
   return constantTimeEqual(token.trim(), expected);
 }
 
+let cachedMediaNsSecret = '';
+let cachedMediaNsValue = '';
+
+/**
+ * Secret-derived edge-cache namespace so internal Cloudflare `caches.default` keys cannot be guessed
+ * even if a mediaId were known, and rotate automatically whenever SESSION_SECRET changes.
+ * Cached per isolate (0ms overhead on subsequent media requests).
+ */
+export async function computeMediaCacheNamespace(secret: string): Promise<string> {
+  if (!secret) return 'default';
+  if (cachedMediaNsSecret === secret && cachedMediaNsValue) return cachedMediaNsValue;
+  const hex = await hmacHex(secret, 'media-cache-ns:v1');
+  const ns = hex.slice(0, 24);
+  cachedMediaNsSecret = secret;
+  cachedMediaNsValue = ns;
+  return ns;
+}
+
 export function extractCookie(cookieHeader: string | null, name = COOKIE_NAME): string | undefined {
   if (!cookieHeader) return undefined;
   for (const part of cookieHeader.split(';')) {

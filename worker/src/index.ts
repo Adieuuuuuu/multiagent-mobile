@@ -1,6 +1,7 @@
 import {
   buildClearCookieHeader,
   buildSessionCookieHeader,
+  computeMediaCacheNamespace,
   constantTimeEqual,
   createSessionToken,
   extractCookie,
@@ -113,6 +114,8 @@ function jsonNoStore(data: unknown, status = 200, extraHeaders?: Record<string, 
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store, no-cache, must-revalidate',
       'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
       ...extraHeaders,
     },
   });
@@ -177,6 +180,8 @@ async function proxyDoJson(res: Response): Promise<Response> {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store, no-cache, must-revalidate',
         'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+        'Referrer-Policy': 'no-referrer',
       },
     });
   }
@@ -322,6 +327,17 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
     }
 
     // 4. Auth status / login / logout
+    // Defense-in-depth CSRF guard: reject cross-origin mutating browser requests to cookie-authenticated endpoints.
+    if (
+      (request.method === 'POST' || request.method === 'DELETE' || request.method === 'PUT') &&
+      !pathname.startsWith('/api/bridge/')
+    ) {
+      const origin = request.headers.get('Origin');
+      if (origin && origin !== url.origin) {
+        return jsonNoStore({ error: 'Cross-origin request rejected' }, 403);
+      }
+    }
+
     if (pathname === '/api/auth/status' && request.method === 'GET') {
       const authed = await isAuthenticated(request, env);
       return jsonNoStore({ authenticated: authed, configured: Boolean(env.APP_PASSCODE && env.SESSION_SECRET) });
@@ -346,17 +362,26 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
         );
       }
 
+      const rawLoginBody = await readRequestBodyLimited(request, 4096);
+      if (!rawLoginBody) {
+        return jsonNoStore({ error: '请求体过大' }, 413);
+      }
       let body: { passcode?: string; pairToken?: string };
       try {
-        body = (await request.json()) as { passcode?: string; pairToken?: string };
+        body = JSON.parse(new TextDecoder().decode(rawLoginBody)) as { passcode?: string; pairToken?: string };
       } catch {
         return jsonNoStore({ error: 'Invalid JSON body' }, 400);
       }
 
-      const passOk = typeof body.passcode === 'string' && constantTimeEqual(body.passcode, env.APP_PASSCODE);
+      const passOk =
+        typeof body.passcode === 'string' &&
+        body.passcode.length > 0 &&
+        body.passcode.length <= 256 &&
+        constantTimeEqual(body.passcode, env.APP_PASSCODE);
       const pairOk =
         !passOk &&
         typeof body.pairToken === 'string' &&
+        body.pairToken.length <= 256 &&
         (await verifyPairingToken(body.pairToken, env.APP_PASSCODE, env.SESSION_SECRET));
 
       if (!passOk && !pairOk) {
@@ -427,10 +452,12 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
       const preferWebp = /\bimage\/webp\b/i.test(request.headers.get('Accept') || '');
       const fmt = preferWebp ? 'webp' : 'orig';
       const edgeCache = (caches as unknown as { default?: Cache }).default;
+      const cacheNs = await computeMediaCacheNamespace(env.SESSION_SECRET);
       // IMPORTANT: Cloudflare caches.default ONLY persists keys on the active zone's own hostname (`url.origin`).
       // Using a synthetic `.internal` hostname caused silent cache misses on every single request.
+      // Prefix with a secret-derived namespace so cache keys are unguessable and invalidate on secret rotation.
       const cacheKey = new Request(
-        `${url.origin}/__media_cache/v2/${mediaId}?thumb=${thumb}&fmt=${fmt}`,
+        `${url.origin}/__media_cache/v2/${cacheNs}/${mediaId}?thumb=${thumb}&fmt=${fmt}`,
         { method: 'GET' }
       );
       if (edgeCache) {
