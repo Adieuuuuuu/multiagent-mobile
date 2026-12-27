@@ -5,7 +5,7 @@
 ### 软件环境（已验证：Windows 11）
 
 - Windows 11（本仓库的完整验收环境；macOS / Linux 需要先适配路径与进程，见 `docs/ADAPTERS.md`）
-- Node.js **20.19+ 或 22 LTS**（含 npm）；`npx wrangler` 由项目 `devDependencies` 提供
+- Node.js **24 LTS**（含 npm；桥使用内置 `node:sqlite`，请用 `node -e "require('node:sqlite')"` 验证，Node 20/旧版 Node 22 不可用）；`npx wrangler` 由项目 `devDependencies` 提供
 - Git（可选，用于克隆）
 - 可选：Python 3（增强 PDF/Office/Excel 预览），ffmpeg（视频缩略图）
 - 可选：云端的 Cloudflare 账号（上线部署时必需）

@@ -85,7 +85,7 @@
 
 ## 4. 依赖与降级
 
-- **基础聊天/列表/步骤/图片**：仅需 Node.js 20+ 与能连上的桌面端；不需要 Python/ffmpeg。
+- **基础聊天/列表/步骤/图片**：需要 Node.js 24 LTS（桥的 Claude 适配器直接使用内置 `node:sqlite`；Node 20/旧版 Node 22 不可用）与能连上的桌面端；不需要 Python/ffmpeg。
 - **图片缩略图/大图与 PDF/Office 页面预览（推荐安装）**：桥使用 Python `Pillow` 生成 WebP 缩略图/压缩原图（常驻 worker 池），使用 `PyMuPDF` 渲染 PDF/Office 转换后的页面；缺少这些 Python 包时对应增强预览会回退到基础路径或报错，不影响基础对话与文件卡片展示。
 - **文件预览增强（可选）**：部分 PDF 页面渲染、Office/Excel 精确预览调用本机 `python`（Windows 上部分格式还会通过 Office COM）；缺少 Python/Office/依赖时对应预览可能失败或回退为基础预览，不影响基础对话。图标已随仓库提供，无需生成。
 - **视频缩略图（可选）**：`ffmpeg`（或设置 `FFMPEG_PATH`）。

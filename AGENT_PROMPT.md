@@ -26,7 +26,7 @@
 然后检查本机环境并把发现简要告诉用户：
 
 - 操作系统与版本（本仓库只在 **Windows 11** 上完成过完整验收；如果是 macOS / Linux，先说明需要适配路径/进程，不要声称开箱即用）
-- Node.js / npm 版本（建议 Node.js 20.19+ 或 22 LTS）、git、Python 3 是否可用
+- Node.js / npm 版本（**需要 Node.js 24 LTS**：桥直接使用内置 `node:sqlite`，请用 `node -e "require('node:sqlite')"` 验证；Node 20 或旧版 Node 22 不可用）、git、Python 3 是否可用
 - 已安装并正在运行哪些桌面端：Antigravity Desktop、Claude Code Desktop (3p)、Codex Desktop / Codex CLI
 - 是否已有 Cloudflare 登录态或可用凭据（**只检查是否已登录，不要让用户在聊天里发 token/密码**）
 - 当前 Agent 是否有 Computer Use / 浏览器自动化 MCP 工具
