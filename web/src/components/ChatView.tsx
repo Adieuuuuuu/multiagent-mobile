@@ -550,8 +550,18 @@ export function ChatView({
   const sideQuestionModelEffortKey = sideQuestionModelEffortParam
     ? decodeURIComponent(sideQuestionModelEffortParam)
     : null;
+  const sideQuestionAttachOpen = top === 'side-question-attach';
+  const sideQuestionLightboxParam = top?.startsWith('side-question-lightbox:')
+    ? top.slice('side-question-lightbox:'.length)
+    : null;
   const sideQuestionOpen =
-    top === 'side-question' || top === 'side-question-model' || Boolean(sideQuestionModelEffortKey);
+    top === 'side-question' ||
+    top === 'side-question-model' ||
+    Boolean(sideQuestionModelEffortKey) ||
+    sideQuestionAttachOpen ||
+    Boolean(sideQuestionLightboxParam) ||
+    (nav.hasOverlay('side-question') &&
+      Boolean(top?.startsWith('file-view:') || top?.startsWith('link-confirm:')));
   const sideQuestionModelOpen = top === 'side-question-model';
   const subagentsSheetOpen = top === 'subagents';
   const backgroundTasksSheetOpen = top === 'background-tasks';
@@ -4214,6 +4224,7 @@ export function ChatView({
       {agent && (
         <SideQuestionSheet
           open={sideQuestionOpen}
+          isTopOverlay={top === 'side-question'}
           sessionId={sessionId}
           agent={agent}
           models={models}
@@ -4222,6 +4233,8 @@ export function ChatView({
           modelPickerOpen={sideQuestionModelOpen}
           modelEffortOpen={Boolean(sideQuestionModelEffortKey)}
           modelEffortGroupKey={sideQuestionModelEffortKey}
+          attachMenuOpen={sideQuestionAttachOpen}
+          lightboxParam={sideQuestionLightboxParam}
           onOpenModelPicker={() => nav.pushOverlay('side-question-model')}
           onCloseModelPicker={() => nav.popOverlay()}
           onOpenModelEffort={(key) =>
@@ -4229,6 +4242,10 @@ export function ChatView({
           }
           onCloseModelEffort={() => nav.popOverlay()}
           onPopModelOverlays={nav.popOverlays}
+          onOpenAttachMenu={() => nav.pushOverlay('side-question-attach')}
+          onCloseAttachMenu={() => nav.popOverlay()}
+          onOpenLightbox={(param) => nav.pushOverlay(`side-question-lightbox:${param}`)}
+          onCloseLightbox={() => nav.popOverlay()}
           bridgeOnline={bridgeOnline}
           onOpenLink={(url) => nav.pushOverlay(`link-confirm:${encodeURIComponent(url)}`)}
           onOpenFilePath={openFilePathOrCopy}

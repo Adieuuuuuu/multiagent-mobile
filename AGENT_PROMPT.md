@@ -129,7 +129,7 @@ npx wrangler secret list --name multiagent-mobile
 curl.exe -s https://<你的域名>/api/health          # 200，ok:true，service:"multiagent-mobile"
 curl.exe -s -o NUL -w "%{http_code}" https://<你的域名>/api/state   # 未登录应为 401
 curl.exe -s -o NUL -w "%{http_code}" https://<你的域名>/manifest.webmanifest   # 200
-curl.exe -s -o NUL -w "%{http_code}" https://<你的域名>/sw.js                  # 200，含 multiagent-mobile-v60
+curl.exe -s -o NUL -w "%{http_code}" https://<你的域名>/sw.js                  # 200，含 multiagent-mobile-v62
 ```
 
 （若你修改了前端构建或 SW 版本号，以实际构建结果为准。）
@@ -190,7 +190,7 @@ curl.exe -s -o NUL -w "%{http_code}" https://<你的域名>/sw.js               
 
 本公开仓库不带自动化测试夹具；以下真实验收必须实际执行，不能用“构建通过”代替：
 
-1. 未登录访问 `/api/state` 返回 401；`/api/health` 200；manifest 与 `sw.js` 正常。
+1. 未登录访问 `/api/state` 返回 401；`/api/health` 200；manifest 与 `sw.js` 正常；`/__media_cache/v2/x` 返回 404；`/` 响应头包含 `Strict-Transport-Security`。
 2. 用手机或 390×844 移动视口打开配对链接：应自动登录并进入首页，显示桌面主机在线胶囊与真实会话列表（至少用户启用且本机可用的 Agent）。
 3. 点开一个真实会话：能看到完整历史/步骤；返回首页不丢滚动位置。只读检查不会写入数据。
 4. 若用户已明确同意写入测试：在专用测试会话或用户指定的项目里发送一条消息，确认桌面端同一会话收到并执行、回复与步骤回到手机；不要把“只读到列表”说成“发送已验收”。

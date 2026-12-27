@@ -14,11 +14,14 @@
 | 续发 / 插队 | `SendUserCascadeMessage` | `thread/resume` + `turn/start` / `turn/steer` | 桥托管 `claude.exe` stream-json（`--resume` 或新建） |
 | 实时更新 | 无推送：桥轮询（运行中约 1.2s / 空闲约 4s） | app-server WS 通知 + 防抖推送 | stream-json 事件 + `fs.watchFile` 监听 transcript / `local_*.json` |
 | 中断 / 重启 | 回合跑在独立 language server，桥重启不打断 | 回合跑在独立 app-server；桥重启不打断（桥托管回合上报 `activeTurnIds`） | 桥托管 `claude.exe` 子进程；记录 `.claude-active-runs.json` 并在桥异常重启后续跑；用户主动取消 ≠ 中断 |
-| 会话中提问 / 审批 | `CORTEX_STEP_TYPE_ASK_QUESTION` → `HandleCascadeUserInteraction` | app-server 服务端请求（`item/tool/requestUserInput`、`item/commandExecution/requestApproval` 等） | 桥托管回合 `can_use_tool` 控制请求；桌面自运行回合只读展示 |
+| 会话中提问 `pendingQuestion` / 审批 | `CORTEX_STEP_TYPE_ASK_QUESTION` → `HandleCascadeUserInteraction` | app-server 服务端请求（`item/tool/requestUserInput`、`item/commandExecution/requestApproval` 等） | 桥托管回合 `can_use_tool` 控制请求；桌面自运行回合只读展示 |
+| 侧边提问 `askSideQuestion`（含附件） | `GetModelResponse` 原生 `media`（图片/已上传 PDF/图/视频 ≤15 MB），Word/Excel/PPT/文本/大型 PDF 经 `previewDesktopFile` 提取正文 | ephemeral `thread/fork` + `turn/start`，支持 `image` / `localImage` 与已上传本机文件路径 | 纯文本走 `side_question` control_request 快速路径；有附件时走隔离 `claude.exe --fork-session --no-session-persistence --permission-mode plan --add-dir <上传目录>`，不污染主会话 |
 | 文件/图片/产物 | 支持 | 支持 | 支持 |
 | 后台任务 | 视桌面端返回 | `thread/backgroundTerminals/list` + turn item 兜底 | 桥托管回合与 transcript 展示 |
 
 三端都归一化到 `shared/protocol.ts` 的 `AgentCapabilities` / `SessionSummary` / `SessionDetail` / `Message` / `Step` / `PendingQuestion` 等模型。上传文件在 prompt 中的路径/内联标记由三端适配器统一经 `bridge/src/uploaded-media.ts` 的 `buildUploadedAttachmentsFromText` 转为 `MessageAttachment(kind: "file")`，前端显示为文件卡片并隐藏本机路径提示词。
+
+侧边提问（Side Question）协议 `SideQuestionPayload` 支持 `images` / `desktopImages`：`/api/sessions/:id/side-question` 允许纯附件提问、`question` 上限 48 KB、整体 payload 受 `MAX_UPLOAD_PAYLOAD_BYTES` 限制（超限 413），Durable Object 转发超时 90s；前端 `SideQuestionSheet.tsx` 提供 `+` 附件入口、剪贴板粘贴图片、上传进度/预览条、图片灯箱与文件预览，不向主会话写入任何内容。
 
 ## 2. 各端数据位置与启动条件
 

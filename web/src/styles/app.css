@@ -1260,6 +1260,10 @@ button {
   background: transparent;
 }
 
+.popover-backdrop.popover-backdrop-top {
+  z-index: 84;
+}
+
 .popover-backdrop.is-closing {
   pointer-events: none;
 }
@@ -7832,6 +7836,14 @@ button.question-choice:active:not(:disabled) {
   line-height: 1.52;
   white-space: pre-wrap;
   word-break: break-word;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.side-q-user-text {
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .side-q-assistant {
@@ -7869,6 +7881,18 @@ button.question-choice:active:not(:disabled) {
   justify-content: space-between;
   gap: 8px;
   margin-top: 8px;
+}
+
+.side-q-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.wide-main .side-q-attach-popover.floating-popover.bottom-left {
+  left: calc(var(--sidebar-w, 320px) + 1px + max(12px, (100vw - var(--sidebar-w, 320px) - 1px - 720px) / 2 + 12px));
 }
 
 /* Wide screens (iPad / desktop): the shell is already edge-to-edge; give edge-hugging chrome

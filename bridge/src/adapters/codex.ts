@@ -12,6 +12,8 @@ import {
   computeUnifiedDiffStats,
   deriveThinkingHeadline,
   estimateBase64Bytes,
+  extractUploadedFilesFromText,
+  extractUploadedVideosFromText,
   formatCodexViewedImagesLabel,
   formatStepLiveStatus,
   isVisibleActivityStep,
@@ -5767,7 +5769,22 @@ export class CodexAdapter implements DesktopAdapter {
 
   /** Native Codex Side Question via ephemeral `thread/fork` (zero pollution to main conversation!) */
   async askSideQuestion(nativeId: string, payload: SideQuestionPayload): Promise<SideQuestionResult> {
-    const question = (payload.question || '').trim();
+    const rawQuestion = (payload.question || '').trim();
+    const imageInputs: Array<Record<string, unknown>> = [];
+    for (const img of payload.images || []) {
+      if (!img?.base64) continue;
+      imageInputs.push({ type: 'image', url: `data:${img.mimeType || 'image/jpeg'};base64,${img.base64}` });
+    }
+    for (const ref of payload.desktopImages || []) {
+      const resolved = path.resolve(ref.path || '');
+      if (isAllowedUploadPath(resolved) && fs.existsSync(resolved)) {
+        imageInputs.push({ type: 'localImage', path: resolved });
+      }
+    }
+    const hasUploadedFiles =
+      extractUploadedFilesFromText(rawQuestion).length > 0 || extractUploadedVideosFromText(rawQuestion).length > 0;
+    const hasAttachments = imageInputs.length > 0 || hasUploadedFiles;
+    const question = rawQuestion || (imageInputs.length > 0 ? '请查看附件图片并回答' : '');
     if (!question) throw new Error('请输入侧边问题内容');
 
     let forkedId = '';
@@ -5798,7 +5815,7 @@ export class CodexAdapter implements DesktopAdapter {
               .map((h) => `${h.role === 'user' ? 'User' : 'Assistant'}: ${h.content.slice(0, 800)}`)
               .join('\n')}\n\n`
           : '';
-      const waitP = this.waitForEphemeralTurn(forkedId, 60_000);
+      const waitP = this.waitForEphemeralTurn(forkedId, hasAttachments ? 75_000 : 60_000);
       await this.rpc('turn/start', {
         threadId: forkedId,
         approvalPolicy: 'never',
@@ -5808,8 +5825,9 @@ export class CodexAdapter implements DesktopAdapter {
         input: [
           {
             type: 'text',
-            text: `${historyCtx}[Side Question — answer concisely based on the forked conversation context without modifying files]\n${question}`,
+            text: `${historyCtx}[Side Question — answer concisely based on the forked conversation context and any attached images/files without modifying files]\n${question}`,
           },
+          ...imageInputs,
         ],
       });
       await waitP;

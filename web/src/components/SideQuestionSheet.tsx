@@ -1,22 +1,48 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { AgentId, ModelOption } from '@shared/protocol';
-import { api } from '../api';
+import { basenameFromPath, formatBytes } from '@shared/format';
+import type { AgentId, DesktopImageRef, MessageAttachment, ModelOption } from '@shared/protocol';
+import { api, DOCUMENT_FILE_ACCEPT } from '../api';
+import {
+  awaitOrUploadImageToDesktop,
+  cancelPendingFileUpload,
+  compressImageFilesConcurrent,
+  extractVideoPoster,
+  formatAttachedFilesForPrompt,
+  formatVideoDuration,
+  tryReadInlineTextFile,
+  uploadImageToDesktop,
+  uploadLargeFileToDesktop,
+  type PendingFile,
+  type PendingImage,
+} from '../hooks/useDrafts';
+import { usePresence } from '../hooks/usePresence';
 import {
   ModelLogo,
   DotsMatrixSpinner,
+  FileTypeIcon,
+  resolveFileIconMeta,
   IconArrowUp,
+  IconCamera,
   IconCheck,
   IconClose,
   IconCopy,
+  IconFile,
+  IconImage,
   IconPlus,
 } from './BrandIcons';
+import { HorizontalMediaStrip } from './HorizontalMediaStrip';
+import { ImageLightbox, type LightboxImage } from './ImageLightbox';
 import { MarkdownBody } from './MarkdownBody';
+import { MediaThumbImg } from './MediaThumbImg';
 import { ModelSheet, resolveModelDisplayParts } from './ModelSheet';
 
 interface SideMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  /** Full prompt text (including inline/uploaded file markers) passed into follow-up history */
+  promptText?: string;
+  attachments?: MessageAttachment[];
   error?: string;
 }
 
@@ -25,6 +51,8 @@ interface SideTab {
   title: string;
   messages: SideMessage[];
   draft: string;
+  images: PendingImage[];
+  files: PendingFile[];
   busy: boolean;
 }
 
@@ -37,12 +65,23 @@ function makeEmptyTab(): SideTab {
     title: 'New Side Question',
     messages: [],
     draft: '',
+    images: [],
+    files: [],
     busy: false,
   };
 }
 
+function normalizeStoredTabs(tabs: SideTab[]): SideTab[] {
+  return tabs.map((t) => ({
+    ...t,
+    images: Array.isArray(t.images) ? t.images : [],
+    files: Array.isArray(t.files) ? t.files : [],
+  }));
+}
+
 interface SideQuestionSheetProps {
   open: boolean;
+  isTopOverlay?: boolean;
   sessionId: string;
   agent: AgentId;
   models: ModelOption[];
@@ -51,11 +90,17 @@ interface SideQuestionSheetProps {
   modelPickerOpen: boolean;
   modelEffortOpen?: boolean;
   modelEffortGroupKey?: string | null;
+  attachMenuOpen?: boolean;
+  lightboxParam?: string | null;
   onOpenModelPicker: () => void;
   onCloseModelPicker: () => void;
   onOpenModelEffort?: (groupKey: string) => void;
   onCloseModelEffort?: () => void;
   onPopModelOverlays?: (count: number) => void;
+  onOpenAttachMenu?: () => void;
+  onCloseAttachMenu?: () => void;
+  onOpenLightbox?: (param: string) => void;
+  onCloseLightbox?: () => void;
   bridgeOnline: boolean;
   onOpenLink?: (url: string) => void;
   onOpenFilePath?: (filePath: string) => void;
@@ -65,6 +110,7 @@ interface SideQuestionSheetProps {
 
 export function SideQuestionSheet({
   open,
+  isTopOverlay = true,
   sessionId,
   agent,
   models,
@@ -73,11 +119,17 @@ export function SideQuestionSheet({
   modelPickerOpen,
   modelEffortOpen = false,
   modelEffortGroupKey = null,
+  attachMenuOpen = false,
+  lightboxParam = null,
   onOpenModelPicker,
   onCloseModelPicker,
   onOpenModelEffort,
   onCloseModelEffort,
   onPopModelOverlays,
+  onOpenAttachMenu,
+  onCloseAttachMenu,
+  onOpenLightbox,
+  onCloseLightbox,
   bridgeOnline,
   onOpenLink,
   onOpenFilePath,
@@ -86,7 +138,7 @@ export function SideQuestionSheet({
 }: SideQuestionSheetProps) {
   const [tabs, setTabs] = useState<SideTab[]>(() => {
     const existing = sideTabsBySession.get(sessionId);
-    if (existing && existing.length > 0) return existing;
+    if (existing && existing.length > 0) return normalizeStoredTabs(existing);
     const init = [makeEmptyTab()];
     sideTabsBySession.set(sessionId, init);
     return init;
@@ -95,19 +147,59 @@ export function SideQuestionSheet({
   const [selectedModelId, setSelectedModelId] = useState<string | undefined>(defaultModelId);
   const [selectedEffort, setSelectedEffort] = useState<string | undefined>(defaultEffort);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [localAttachOpen, setLocalAttachOpen] = useState(false);
+  const [localLightboxParam, setLocalLightboxParam] = useState<string | null>(null);
   const pickedModelRef = useRef(false);
+  const mountedRef = useRef(true);
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const effectiveAttachOpen = onOpenAttachMenu ? attachMenuOpen : localAttachOpen;
+  const effectiveLightboxParam = onOpenLightbox ? lightboxParam : localLightboxParam;
+  const attachPopoverPresence = usePresence(effectiveAttachOpen, 150);
+
+  const openAttachMenu = () => {
+    if (onOpenAttachMenu) onOpenAttachMenu();
+    else setLocalAttachOpen(true);
+  };
+  const closeAttachMenu = () => {
+    if (onCloseAttachMenu) onCloseAttachMenu();
+    else setLocalAttachOpen(false);
+  };
+  const openLightbox = (param: string) => {
+    if (onOpenLightbox) onOpenLightbox(param);
+    else setLocalLightboxParam(param);
+  };
+  const closeLightbox = () => {
+    if (onCloseLightbox) onCloseLightbox();
+    else setLocalLightboxParam(null);
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     pickedModelRef.current = false;
     setSelectedModelId(defaultModelId);
     setSelectedEffort(defaultEffort);
+    setLocalAttachOpen(false);
+    setLocalLightboxParam(null);
     const existing = sideTabsBySession.get(sessionId);
     if (existing && existing.length > 0) {
-      setTabs(existing);
-      setActiveTabId((cur) => (existing.some((t) => t.id === cur) ? cur : existing[0].id));
+      const normalized = normalizeStoredTabs(existing);
+      sideTabsBySession.set(sessionId, normalized);
+      setTabs(normalized);
+      setActiveTabId((cur) => (normalized.some((t) => t.id === cur) ? cur : normalized[0].id));
     } else {
       const init = [makeEmptyTab()];
       sideTabsBySession.set(sessionId, init);
@@ -124,7 +216,9 @@ export function SideQuestionSheet({
   }, [defaultModelId, defaultEffort]);
 
   useEffect(() => {
-    if (!open || modelPickerOpen || modelEffortOpen) return;
+    if (!open || !isTopOverlay || modelPickerOpen || modelEffortOpen || effectiveAttachOpen || Boolean(effectiveLightboxParam)) {
+      return;
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
@@ -133,14 +227,35 @@ export function SideQuestionSheet({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, modelPickerOpen, modelEffortOpen, onClose]);
+  }, [open, isTopOverlay, modelPickerOpen, modelEffortOpen, effectiveAttachOpen, effectiveLightboxParam, onClose]);
+
+  useEffect(() => {
+    if (!effectiveAttachOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        closeAttachMenu();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [effectiveAttachOpen]);
+
+  const updateTabsForSession = (targetSid: string, updater: (prev: SideTab[]) => SideTab[]) => {
+    const base = normalizeStoredTabs(sideTabsBySession.get(targetSid) || []);
+    const next = updater(base);
+    sideTabsBySession.set(targetSid, next);
+    if (mountedRef.current && sessionIdRef.current === targetSid) {
+      setTabs(next);
+    }
+  };
 
   const updateTabs = (updater: (prev: SideTab[]) => SideTab[]) => {
-    setTabs((prev) => {
-      const next = updater(prev);
-      sideTabsBySession.set(sessionId, next);
-      return next;
-    });
+    updateTabsForSession(sessionId, updater);
+  };
+
+  const updateTabById = (targetSid: string, targetTabId: string, updater: (tab: SideTab) => SideTab) => {
+    updateTabsForSession(targetSid, (prev) => prev.map((t) => (t.id === targetTabId ? updater(t) : t)));
   };
 
   const activeTab = useMemo(
@@ -171,6 +286,44 @@ export function SideQuestionSheet({
     [models, effectiveModelId, effectiveEffort, agent]
   );
 
+  const lightboxState = useMemo<{
+    image: LightboxImage;
+    gallery: LightboxImage[];
+    initialIndex: number;
+  } | null>(() => {
+    if (!effectiveLightboxParam || !activeTab) return null;
+    if (effectiveLightboxParam.startsWith('pending:')) {
+      const pid = effectiveLightboxParam.slice('pending:'.length);
+      const gallery: LightboxImage[] = activeTab.images.map((i) => ({
+        dataUrl: i.dataUrl,
+        name: i.name,
+        mimeType: i.mimeType,
+        sizeBytes: i.sizeBytes,
+      }));
+      const idx = activeTab.images.findIndex((i) => i.id === pid);
+      if (idx < 0 || !gallery[idx]) return null;
+      return { image: gallery[idx], gallery, initialIndex: idx };
+    }
+    const lastColon = effectiveLightboxParam.lastIndexOf(':');
+    if (lastColon <= 0) return null;
+    const msgId = effectiveLightboxParam.slice(0, lastColon);
+    const attIdx = Number(effectiveLightboxParam.slice(lastColon + 1));
+    const msg = activeTab.messages.find((m) => m.id === msgId);
+    const imgAtts = (msg?.attachments || []).filter((a) => a.kind === 'image');
+    if (Number.isNaN(attIdx) || attIdx < 0 || attIdx >= imgAtts.length) return null;
+    const gallery: LightboxImage[] = imgAtts
+      .map((a) => ({
+        dataUrl: a.fullUrl || a.dataUrl || a.thumbUrl || '',
+        thumbUrl: a.thumbUrl || a.dataUrl,
+        name: a.name,
+        mimeType: a.mimeType,
+        sizeBytes: a.sizeBytes,
+      }))
+      .filter((x) => Boolean(x.dataUrl));
+    if (!gallery[attIdx]) return null;
+    return { image: gallery[attIdx], gallery, initialIndex: attIdx };
+  }, [effectiveLightboxParam, activeTab]);
+
   const [mounted, setMounted] = useState(open);
   const [closing, setClosing] = useState(false);
   const [dragY, setDragY] = useState(0);
@@ -199,7 +352,155 @@ export function SideQuestionSheet({
 
   if (!mounted || !activeTab) return null;
 
-  const canSend = Boolean(activeTab.draft.trim() && bridgeOnline && !activeTab.busy);
+  const tabImages = activeTab.images;
+  const tabFiles = activeTab.files;
+  const uploadingImageCount = tabImages.filter((i) => i.uploadStatus === 'uploading').length;
+  const readyImageCount = tabImages.filter((i) => Boolean(i.desktopPath)).length;
+  const hasUploadingFiles = tabFiles.some((f) => f.uploadStatus === 'uploading');
+  const hasUploadingAttachments = hasUploadingFiles || uploadingImageCount > 0;
+  const readyPendingFiles = tabFiles.filter((f) => f.uploadStatus !== 'error' && f.uploadStatus !== 'uploading');
+  const hasSendableImages = tabImages.length > 0;
+  const canSend = Boolean(
+    (activeTab.draft.trim() || hasSendableImages || readyPendingFiles.length > 0) &&
+      bridgeOnline &&
+      !activeTab.busy &&
+      !hasUploadingFiles
+  );
+
+  const startDesktopImageUpload = async (targetSid: string, targetTabId: string, img: PendingImage) => {
+    try {
+      const done = await uploadImageToDesktop(img);
+      updateTabById(targetSid, targetTabId, (t) => ({
+        ...t,
+        images: t.images.map((x) =>
+          x.id === img.id
+            ? { ...x, desktopPath: done.desktopPath, uploadStatus: 'ready', uploadError: undefined }
+            : x
+        ),
+      }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '图片上传失败';
+      if (msg === '已取消上传') return;
+      updateTabById(targetSid, targetTabId, (t) => ({
+        ...t,
+        images: t.images.map((x) =>
+          x.id === img.id ? { ...x, uploadStatus: 'error', uploadError: msg } : x
+        ),
+      }));
+    }
+  };
+
+  const startDesktopFileUpload = async (targetSid: string, targetTabId: string, file: File, isVideo: boolean) => {
+    if (!bridgeOnline) {
+      onNotify(`无法上传 ${file.name}：电脑桌面桥当前离线，请先确认主机已连接`);
+      return;
+    }
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const posterInfo = isVideo ? await extractVideoPoster(file) : {};
+    const initial: PendingFile = {
+      id,
+      name: file.name || (isVideo ? 'video.mp4' : 'file.bin'),
+      mimeType: file.type || (isVideo ? 'video/mp4' : 'application/octet-stream'),
+      sizeBytes: file.size,
+      kind: isVideo ? 'video' : 'binary',
+      posterDataUrl: posterInfo.posterDataUrl,
+      durationSec: posterInfo.durationSec,
+      uploadStatus: 'uploading',
+      uploadPhase: 'cloud',
+      uploadProgress: 1,
+    };
+    updateTabById(targetSid, targetTabId, (t) => ({ ...t, files: [...t.files, initial] }));
+
+    try {
+      const done = await uploadLargeFileToDesktop(id, file, (pct, phase) => {
+        updateTabById(targetSid, targetTabId, (t) => ({
+          ...t,
+          files: t.files.map((f) =>
+            f.id === id ? { ...f, uploadProgress: pct, ...(phase ? { uploadPhase: phase } : {}) } : f
+          ),
+        }));
+      });
+      updateTabById(targetSid, targetTabId, (t) => ({
+        ...t,
+        files: t.files.map((f) =>
+          f.id === id
+            ? {
+                ...f,
+                desktopPath: done.desktopPath,
+                sizeBytes: done.sizeBytes,
+                uploadStatus: 'ready',
+                uploadPhase: undefined,
+                uploadProgress: 100,
+              }
+            : f
+        ),
+      }));
+      onNotify(`已上传到电脑：${done.name} (${formatBytes(done.sizeBytes)})`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '上传失败';
+      if (msg === '已取消上传') return;
+      updateTabById(targetSid, targetTabId, (t) => ({
+        ...t,
+        files: t.files.map((f) => (f.id === id ? { ...f, uploadStatus: 'error', uploadError: msg } : f)),
+      }));
+      onNotify(`上传 ${file.name} 失败：${msg}`);
+    }
+  };
+
+  const handleAttachMediaOrFiles = async (fileList: FileList | File[]) => {
+    const targetSid = sessionId;
+    const targetTabId = activeTab.id;
+    const arr = Array.from(fileList);
+    const imageFiles: File[] = [];
+    const otherFiles: File[] = [];
+
+    for (const file of arr) {
+      const isImage =
+        file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name || '');
+      if (isImage) imageFiles.push(file);
+      else otherFiles.push(file);
+    }
+
+    const imageTask =
+      imageFiles.length > 0
+        ? compressImageFilesConcurrent(
+            imageFiles,
+            150_000,
+            3,
+            (compressed) => {
+              const entry: PendingImage = bridgeOnline
+                ? { ...compressed, uploadStatus: 'uploading' }
+                : compressed;
+              updateTabById(targetSid, targetTabId, (t) => ({ ...t, images: [...t.images, entry] }));
+              if (bridgeOnline) {
+                void startDesktopImageUpload(targetSid, targetTabId, entry);
+              }
+            },
+            (err, file) => {
+              onNotify(err instanceof Error ? err.message : `图片 ${file.name} 处理失败`);
+            }
+          )
+        : Promise.resolve([]);
+
+    for (const file of otherFiles) {
+      const isVideo =
+        file.type.startsWith('video/') || /\.(mp4|mov|webm|mkv|avi|m4v|3gp)$/i.test(file.name || '');
+
+      if (isVideo) {
+        void startDesktopFileUpload(targetSid, targetTabId, file, true);
+        continue;
+      }
+
+      const inlineText = await tryReadInlineTextFile(file);
+      if (inlineText) {
+        updateTabById(targetSid, targetTabId, (t) => ({ ...t, files: [...t.files, inlineText] }));
+      } else {
+        void startDesktopFileUpload(targetSid, targetTabId, file, false);
+      }
+    }
+
+    await imageTask;
+  };
 
   const handleAddTab = () => {
     const nextTab = makeEmptyTab();
@@ -209,6 +510,11 @@ export function SideQuestionSheet({
   };
 
   const handleCloseTab = (tid: string) => {
+    const closingTab = tabs.find((t) => t.id === tid);
+    if (closingTab) {
+      for (const img of closingTab.images) cancelPendingFileUpload(img.id);
+      for (const f of closingTab.files) cancelPendingFileUpload(f.id);
+    }
     if (tabs.length <= 1) {
       const fresh = makeEmptyTab();
       updateTabs(() => [fresh]);
@@ -225,52 +531,140 @@ export function SideQuestionSheet({
   };
 
   const handleSend = async () => {
-    const question = activeTab.draft.trim();
-    if (!question || activeTab.busy || !bridgeOnline) return;
+    if (hasUploadingFiles) {
+      onNotify('视频或文件正在上传到电脑，请等待完成后发送');
+      return;
+    }
+    const displayText = activeTab.draft.trim();
+    const rawImages = [...activeTab.images];
+    const rawFiles = activeTab.files.filter((f) => f.uploadStatus !== 'error' && f.uploadStatus !== 'uploading');
+    if ((!displayText && rawImages.length === 0 && rawFiles.length === 0) || activeTab.busy || !bridgeOnline) {
+      return;
+    }
+
+    const targetSid = sessionId;
     const targetTabId = activeTab.id;
     const priorHistory = activeTab.messages
-      .filter((m) => !m.error && m.content.trim())
-      .map((m) => ({ role: m.role, content: m.content }));
+      .filter((m) => !m.error && (m.promptText || m.content).trim())
+      .map((m) => ({ role: m.role, content: (m.promptText || m.content).trim() }));
+
+    // Ensure large / still-uploading / previously-failed images are uploaded to desktop disk before sending
+    let resolvedImages = [...rawImages];
+    const missingDesktop = resolvedImages.filter((i) => !i.desktopPath);
+    const totalInlineB64 = missingDesktop.reduce((sum, i) => sum + i.base64.length, 0);
+    if (
+      missingDesktop.length > 0 &&
+      (resolvedImages.length > 2 ||
+        totalInlineB64 > 340_000 ||
+        missingDesktop.some((i) => i.uploadStatus === 'error' || i.uploadStatus === 'uploading'))
+    ) {
+      updateTabById(targetSid, targetTabId, (t) => ({ ...t, busy: true }));
+      try {
+        const uploadedMap = new Map<string, string>();
+        await Promise.all(
+          missingDesktop.map(async (img) => {
+            const done = await awaitOrUploadImageToDesktop(img);
+            uploadedMap.set(img.id, done.desktopPath);
+          })
+        );
+        resolvedImages = resolvedImages.map((img) =>
+          uploadedMap.has(img.id)
+            ? { ...img, desktopPath: uploadedMap.get(img.id), uploadStatus: 'ready' as const, uploadError: undefined }
+            : img
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '图片上传失败';
+        updateTabById(targetSid, targetTabId, (t) => ({ ...t, busy: false }));
+        onNotify(`图片上传失败：${msg}`);
+        return;
+      }
+    }
+
+    const desktopImgsToSend: DesktopImageRef[] = [];
+    const inlineImgsToSend: Array<{ mimeType: string; base64: string; name?: string }> = [];
+    for (const img of resolvedImages) {
+      if (img.desktopPath) {
+        desktopImgsToSend.push({ path: img.desktopPath, mimeType: img.mimeType, name: img.name });
+      } else {
+        inlineImgsToSend.push({ mimeType: img.mimeType, base64: img.base64, name: img.name });
+      }
+    }
+
+    const filePrefix = rawFiles.length > 0 ? formatAttachedFilesForPrompt(rawFiles) : '';
+    const promptQuestion = [filePrefix, displayText].filter(Boolean).join('\n\n');
+
+    const userAttachments: MessageAttachment[] = [
+      ...resolvedImages.map((i) => ({
+        kind: 'image' as const,
+        mimeType: i.mimeType,
+        dataUrl: i.dataUrl,
+        name: i.name,
+        sizeBytes: i.sizeBytes,
+        ...(i.desktopPath ? { sourcePath: i.desktopPath } : {}),
+      })),
+      ...rawFiles.map((f) => {
+        const isVideo = f.kind === 'video' || (f.mimeType || '').startsWith('video/');
+        return {
+          kind: (isVideo ? 'video' : 'file') as 'video' | 'file',
+          mimeType: f.mimeType || (isVideo ? 'video/mp4' : 'application/octet-stream'),
+          name: f.name,
+          sizeBytes: f.sizeBytes,
+          ...(f.posterDataUrl ? { dataUrl: f.posterDataUrl } : {}),
+          ...(f.durationSec ? { durationSec: f.durationSec } : {}),
+          ...(f.desktopPath ? { sourcePath: f.desktopPath } : {}),
+        };
+      }),
+    ];
+
+    const historyPrompt =
+      promptQuestion ||
+      (resolvedImages.length > 0
+        ? `[Attached ${resolvedImages.length} image(s): ${resolvedImages.map((i) => i.name).join(', ')}]`
+        : '');
+    const fallbackTitle =
+      displayText.slice(0, 22) ||
+      rawFiles[0]?.name.slice(0, 22) ||
+      resolvedImages[0]?.name.slice(0, 22) ||
+      '图片附件';
+
     const userMsg: SideMessage = {
       id: `squ-${Date.now()}`,
       role: 'user',
-      content: question,
+      content: displayText,
+      promptText: historyPrompt,
+      attachments: userAttachments.length > 0 ? userAttachments : undefined,
     };
 
-    updateTabs((prev) =>
-      prev.map((t) =>
-        t.id === targetTabId
-          ? {
-              ...t,
-              title: t.messages.length === 0 ? question.slice(0, 22) : t.title,
-              messages: [...t.messages, userMsg],
-              draft: '',
-              busy: true,
-            }
-          : t
-      )
-    );
+    updateTabById(targetSid, targetTabId, (t) => ({
+      ...t,
+      title: t.messages.length === 0 ? fallbackTitle : t.title,
+      messages: [...t.messages, userMsg],
+      draft: '',
+      images: [],
+      files: [],
+      busy: true,
+    }));
 
     try {
-      const res = await api.askSideQuestion(sessionId, {
-        sessionId,
-        question,
+      const res = await api.askSideQuestion(targetSid, {
+        sessionId: targetSid,
+        question: promptQuestion,
         history: priorHistory.length > 0 ? priorHistory : undefined,
         modelId: selectedModelId || defaultModelId,
         ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+        ...(inlineImgsToSend.length > 0 ? { images: inlineImgsToSend } : {}),
+        ...(desktopImgsToSend.length > 0 ? { desktopImages: desktopImgsToSend } : {}),
       });
       const assistantMsg: SideMessage = {
         id: `sqa-${Date.now()}`,
         role: 'assistant',
         content: res.answer || '（无回答内容）',
       };
-      updateTabs((prev) =>
-        prev.map((t) =>
-          t.id === targetTabId
-            ? { ...t, messages: [...t.messages, assistantMsg], busy: false }
-            : t
-        )
-      );
+      updateTabById(targetSid, targetTabId, (t) => ({
+        ...t,
+        messages: [...t.messages, assistantMsg],
+        busy: false,
+      }));
     } catch (err) {
       const errText = err instanceof Error ? err.message : 'Side Question 请求失败';
       const errMsg: SideMessage = {
@@ -279,18 +673,56 @@ export function SideQuestionSheet({
         content: '',
         error: errText,
       };
-      updateTabs((prev) =>
-        prev.map((t) =>
-          t.id === targetTabId
-            ? { ...t, messages: [...t.messages, errMsg], busy: false }
-            : t
-        )
-      );
+      updateTabById(targetSid, targetTabId, (t) => ({
+        ...t,
+        messages: [...t.messages, errMsg],
+        busy: false,
+      }));
     }
   };
 
   return (
     <>
+    <input
+      ref={photoInputRef}
+      type="file"
+      accept="image/*,video/*"
+      multiple
+      style={{ display: 'none' }}
+      onChange={(e) => {
+        if (e.target.files?.length) {
+          void handleAttachMediaOrFiles(e.target.files);
+          e.target.value = '';
+        }
+      }}
+    />
+    <input
+      ref={cameraInputRef}
+      type="file"
+      accept="image/*"
+      capture="environment"
+      style={{ display: 'none' }}
+      onChange={(e) => {
+        if (e.target.files?.length) {
+          void handleAttachMediaOrFiles(e.target.files);
+          e.target.value = '';
+        }
+      }}
+    />
+    <input
+      ref={fileInputRef}
+      type="file"
+      accept={DOCUMENT_FILE_ACCEPT}
+      multiple
+      style={{ display: 'none' }}
+      onChange={(e) => {
+        if (e.target.files?.length) {
+          void handleAttachMediaOrFiles(e.target.files);
+          e.target.value = '';
+        }
+      }}
+    />
+
     <div
       className={`sheet-backdrop side-q-backdrop ${closing ? 'is-closing' : 'is-open'}`}
       style={dragging && dragY > 0 ? { opacity: Math.max(0.15, 1 - dragY / 360), transition: 'none' } : undefined}
@@ -422,12 +854,104 @@ export function SideQuestionSheet({
             </div>
           ) : (
             <div className="side-q-messages">
-              {activeTab.messages.map((m) =>
-                m.role === 'user' ? (
-                  <div key={m.id} className="side-q-user-wrap">
-                    <div className="side-q-user-bubble">{m.content}</div>
-                  </div>
-                ) : (
+              {activeTab.messages.map((m) => {
+                if (m.role === 'user') {
+                  const atts = m.attachments || [];
+                  const imgAtts = atts.filter((a) => a.kind === 'image');
+                  const videoAtts = atts.filter((a) => a.kind === 'video');
+                  const fileAtts = atts.filter((a) => a.kind === 'file');
+                  return (
+                    <div key={m.id} className="side-q-user-wrap">
+                      <div className="side-q-user-bubble">
+                        {atts.length > 0 && (
+                          <HorizontalMediaStrip
+                            stripClassName="composer-attachments-strip msg-attachments-strip"
+                            testId={`side-q-msg-attachments-${m.id}`}
+                            itemCount={atts.length}
+                          >
+                            {imgAtts.map((att, idx) => {
+                              const src = att.dataUrl || att.thumbUrl || att.fullUrl;
+                              return src ? (
+                                <button
+                                  key={`img-${idx}`}
+                                  type="button"
+                                  className="composer-thumb msg-attachments-thumb"
+                                  data-testid={`side-q-msg-img-${idx}`}
+                                  aria-label={`${att.name || '图片'}，第 ${idx + 1}/${imgAtts.length} 张`}
+                                  onClick={() => openLightbox(`${m.id}:${idx}`)}
+                                >
+                                  <MediaThumbImg src={src} alt={att.name || 'attachment'} />
+                                  <span className="thumb-index-badge">
+                                    {idx + 1}/{imgAtts.length}
+                                  </span>
+                                </button>
+                              ) : null;
+                            })}
+                            {videoAtts.map((att, idx) => {
+                              const posterSrc = att.dataUrl || att.thumbUrl;
+                              const meta = [formatBytes(att.sizeBytes), formatVideoDuration(att.durationSec)]
+                                .filter(Boolean)
+                                .join(' · ');
+                              return (
+                                <div key={`video-${idx}`} className="composer-file-chip video msg-attachments-video">
+                                  {posterSrc ? (
+                                    <div className="composer-video-poster">
+                                      <MediaThumbImg src={posterSrc} alt={att.name || '视频'} />
+                                      <span className="video-play-badge">▶</span>
+                                    </div>
+                                  ) : (
+                                    <IconFile size={16} />
+                                  )}
+                                  <div className="composer-file-meta">
+                                    <span className="composer-file-name">{att.name || '视频'}</span>
+                                    <span className="composer-file-size">{meta || '视频'}</span>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                            {fileAtts.map((att, idx) => {
+                              const displayName = att.name || basenameFromPath(att.sourcePath) || '文件';
+                              const subLabel = formatBytes(att.sizeBytes) || resolveFileIconMeta(displayName).label;
+                              const badgeText = `${idx + 1}/${fileAtts.length}`;
+                              const inner = (
+                                <>
+                                  <FileTypeIcon name={displayName} size={26} className="msg-file-icon" />
+                                  <div className="msg-file-meta">
+                                    <span className="msg-file-name">{displayName}</span>
+                                    <span className="msg-file-sub">{subLabel}</span>
+                                  </div>
+                                  <span className="thumb-index-badge">{badgeText}</span>
+                                </>
+                              );
+                              return att.sourcePath && onOpenFilePath ? (
+                                <button
+                                  key={`file-${idx}`}
+                                  type="button"
+                                  className="msg-attachments-file is-clickable"
+                                  data-testid={`side-q-msg-file-${idx}`}
+                                  aria-label={`${displayName}，第 ${badgeText} 个文件`}
+                                  onClick={() => onOpenFilePath(att.sourcePath!)}
+                                >
+                                  {inner}
+                                </button>
+                              ) : (
+                                <div
+                                  key={`file-${idx}`}
+                                  className="msg-attachments-file"
+                                  data-testid={`side-q-msg-file-${idx}`}
+                                >
+                                  {inner}
+                                </div>
+                              );
+                            })}
+                          </HorizontalMediaStrip>
+                        )}
+                        {m.content ? <div className="side-q-user-text">{m.content}</div> : null}
+                      </div>
+                    </div>
+                  );
+                }
+                return (
                   <div key={m.id} className="side-q-assistant">
                     {m.content ? (
                       <MarkdownBody
@@ -455,8 +979,8 @@ export function SideQuestionSheet({
                       </div>
                     )}
                   </div>
-                )
-              )}
+                );
+              })}
               {activeTab.busy && (
                 <div className="side-q-loading">
                   <DotsMatrixSpinner size={14} />
@@ -470,6 +994,161 @@ export function SideQuestionSheet({
         {/* Composer Card */}
         <div className="side-q-composer-wrap">
           <div className="side-q-composer">
+            {(tabImages.length > 0 || tabFiles.length > 0) && (
+              <>
+                {hasUploadingAttachments && (() => {
+                  const upFiles = tabFiles.filter((f) => f.uploadStatus === 'uploading');
+                  const parts: string[] = [];
+                  if (uploadingImageCount > 0) {
+                    parts.push(`图片 ${readyImageCount}/${tabImages.length}`);
+                  }
+                  if (upFiles.length > 0) {
+                    const totalBytes = upFiles.reduce((s, f) => s + (f.sizeBytes || 0), 0);
+                    const doneBytes = upFiles.reduce(
+                      (s, f) => s + Math.round(((f.uploadProgress ?? 0) / 100) * (f.sizeBytes || 0)),
+                      0
+                    );
+                    const avgPct =
+                      totalBytes > 0
+                        ? Math.min(99, Math.round((doneBytes / totalBytes) * 100))
+                        : Math.round(upFiles.reduce((s, f) => s + (f.uploadProgress ?? 0), 0) / upFiles.length);
+                    const hasVid = upFiles.some((f) => f.kind === 'video' || (f.mimeType || '').startsWith('video/'));
+                    const kindLabel = hasVid ? '视频' : '文件';
+                    const sizeSuffix =
+                      totalBytes >= 1024 * 1024
+                        ? ` (${formatBytes(doneBytes)} / ${formatBytes(totalBytes)})`
+                        : '';
+                    parts.push(`${kindLabel} ${avgPct}%${sizeSuffix}`);
+                  }
+                  return (
+                    <div className="composer-upload-status" data-testid="side-q-upload-status">
+                      <DotsMatrixSpinner size={12} />
+                      <span>正在上传到电脑：{parts.join(' · ')}</span>
+                    </div>
+                  );
+                })()}
+                <HorizontalMediaStrip
+                  stripClassName="composer-attachments-strip"
+                  testId="side-q-attachments-strip"
+                  itemCount={tabImages.length + tabFiles.length}
+                >
+                  {tabImages.map((img, idx) => (
+                    <div
+                      key={img.id}
+                      className={`composer-thumb ${img.uploadStatus === 'error' ? 'error' : ''}`}
+                      data-testid="side-q-img-thumb"
+                    >
+                      <img
+                        src={img.dataUrl}
+                        alt={img.name}
+                        onClick={() => openLightbox(`pending:${img.id}`)}
+                      />
+                      {img.uploadStatus === 'uploading' && (
+                        <div className="thumb-uploading-overlay" aria-label="上传中">
+                          <span className="thumb-spinner" />
+                        </div>
+                      )}
+                      {img.uploadStatus === 'error' && (
+                        <span className="thumb-error-badge" title={img.uploadError || '上传失败，发送时将重试'}>
+                          !
+                        </span>
+                      )}
+                      {tabImages.length >= 1 && (
+                        <span className="thumb-index-badge">
+                          {idx + 1}/{tabImages.length}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="composer-thumb-del"
+                        aria-label="移除图片"
+                        onClick={() => {
+                          cancelPendingFileUpload(img.id);
+                          updateTabById(sessionId, activeTab.id, (t) => ({
+                            ...t,
+                            images: t.images.filter((x) => x.id !== img.id),
+                          }));
+                        }}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                  {(() => {
+                    const nonVideoFiles = tabFiles.filter(
+                      (pf) => !(pf.kind === 'video' || (pf.mimeType || '').startsWith('video/'))
+                    );
+                    let nonVideoCursor = 0;
+                    return tabFiles.map((f) => {
+                      const isVideo = f.kind === 'video' || (f.mimeType || '').startsWith('video/');
+                      const nonVideoIdx = isVideo ? -1 : nonVideoCursor++;
+                      const dur = formatVideoDuration(f.durationSec);
+                      const isUploading = f.uploadStatus === 'uploading';
+                      const isErr = f.uploadStatus === 'error';
+                      const subText = isUploading
+                        ? f.uploadPhase === 'pc'
+                          ? `同步到电脑 ${f.uploadProgress ?? 0}%`
+                          : `上传至云端 ${f.uploadProgress ?? 0}%`
+                        : isErr
+                          ? f.uploadError || '上传失败'
+                          : [formatBytes(f.sizeBytes), dur, f.desktopPath ? '已传至电脑' : '']
+                              .filter(Boolean)
+                              .join(' · ');
+                      return (
+                        <div
+                          key={f.id}
+                          className={`composer-file-chip ${isErr ? 'error' : ''} ${isVideo ? 'video' : ''}`}
+                          data-testid="side-q-file-chip"
+                        >
+                          {f.posterDataUrl ? (
+                            <div className="composer-video-poster">
+                              <img src={f.posterDataUrl} alt={f.name} />
+                              <span className="video-play-badge">▶</span>
+                            </div>
+                          ) : (
+                            <FileTypeIcon name={f.name} size={24} className="composer-file-icon" />
+                          )}
+                          <div className="composer-file-meta">
+                            <span className="composer-file-name">{f.name}</span>
+                            <span className={`composer-file-size ${isErr ? 'error' : ''}`}>{subText}</span>
+                            {isUploading && (
+                              <div className="upload-mini-bar">
+                                <div
+                                  className="upload-mini-fill"
+                                  style={{ width: `${Math.max(4, f.uploadProgress ?? 0)}%` }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                          <div className="composer-file-right">
+                            <button
+                              type="button"
+                              className="composer-file-del"
+                              aria-label="移除文件"
+                              onClick={() => {
+                                cancelPendingFileUpload(f.id);
+                                updateTabById(sessionId, activeTab.id, (t) => ({
+                                  ...t,
+                                  files: t.files.filter((x) => x.id !== f.id),
+                                }));
+                              }}
+                            >
+                              ×
+                            </button>
+                            {!isVideo && nonVideoFiles.length >= 1 && (
+                              <span className="thumb-index-badge is-inline">
+                                {nonVideoIdx + 1}/{nonVideoFiles.length}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    });
+                  })()}
+                </HorizontalMediaStrip>
+              </>
+            )}
+
             <textarea
               ref={taRef}
               className="composer-textarea"
@@ -485,6 +1164,22 @@ export function SideQuestionSheet({
                   prev.map((t) => (t.id === activeTab.id ? { ...t, draft: val } : t))
                 );
               }}
+              onPaste={(e) => {
+                const items = e.clipboardData?.items;
+                if (!items) return;
+                const pastedFiles: File[] = [];
+                for (let i = 0; i < items.length; i++) {
+                  const it = items[i];
+                  if (it.kind === 'file') {
+                    const f = it.getAsFile();
+                    if (f) pastedFiles.push(f);
+                  }
+                }
+                if (pastedFiles.length > 0) {
+                  e.preventDefault();
+                  void handleAttachMediaOrFiles(pastedFiles);
+                }
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.nativeEvent.isComposing) {
                   e.preventDefault();
@@ -493,26 +1188,39 @@ export function SideQuestionSheet({
               }}
             />
             <div className="side-q-toolbar">
-              <button
-                type="button"
-                className="model-pill-trigger"
-                data-testid="side-q-model-btn"
-                onClick={onOpenModelPicker}
-                aria-label="选择模型"
-              >
-                <ModelLogo
-                  agent={agent}
-                  providerIcon={modelParts.providerIcon}
-                  modelName={modelParts.baseName}
-                  size={16}
-                />
-                <span className="model-trigger-label">
-                  <span className="model-trigger-name">{modelParts.baseName}</span>
-                  {modelParts.effortLabel && (
-                    <span className="model-trigger-effort">{modelParts.effortLabel}</span>
-                  )}
-                </span>
-              </button>
+              <div className="side-q-toolbar-left">
+                <button
+                  type="button"
+                  className="composer-icon-btn"
+                  data-testid="side-q-attach-btn"
+                  aria-label="添加图片或文件"
+                  disabled={!bridgeOnline || activeTab.busy}
+                  onClick={openAttachMenu}
+                >
+                  <IconPlus size={18} />
+                </button>
+
+                <button
+                  type="button"
+                  className="model-pill-trigger"
+                  data-testid="side-q-model-btn"
+                  onClick={onOpenModelPicker}
+                  aria-label="选择模型"
+                >
+                  <ModelLogo
+                    agent={agent}
+                    providerIcon={modelParts.providerIcon}
+                    modelName={modelParts.baseName}
+                    size={16}
+                  />
+                  <span className="model-trigger-label">
+                    <span className="model-trigger-name">{modelParts.baseName}</span>
+                    {modelParts.effortLabel && (
+                      <span className="model-trigger-effort">{modelParts.effortLabel}</span>
+                    )}
+                  </span>
+                </button>
+              </div>
 
               <button
                 type="button"
@@ -529,6 +1237,55 @@ export function SideQuestionSheet({
         </div>
       </div>
     </div>
+
+      {attachPopoverPresence.mounted && (
+        <div
+          className={`popover-backdrop popover-backdrop-top ${attachPopoverPresence.closing ? 'is-closing' : 'is-open'}`}
+          data-testid="side-q-attach-popover"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !attachPopoverPresence.closing) closeAttachMenu();
+          }}
+        >
+          <div className={`floating-popover bottom-left side-q-attach-popover ${attachPopoverPresence.closing ? 'is-closing' : ''}`}>
+            <button
+              type="button"
+              className="popover-row"
+              data-testid="side-q-ctx-photos-btn"
+              onClick={() => {
+                photoInputRef.current?.click();
+                closeAttachMenu();
+              }}
+            >
+              <IconImage size={17} />
+              <span className="popover-row-label">Photos &amp; Videos</span>
+            </button>
+            <button
+              type="button"
+              className="popover-row"
+              data-testid="side-q-ctx-camera-btn"
+              onClick={() => {
+                cameraInputRef.current?.click();
+                closeAttachMenu();
+              }}
+            >
+              <IconCamera size={17} />
+              <span className="popover-row-label">Camera</span>
+            </button>
+            <button
+              type="button"
+              className="popover-row"
+              data-testid="side-q-ctx-files-btn"
+              onClick={() => {
+                fileInputRef.current?.click();
+                closeAttachMenu();
+              }}
+            >
+              <IconFile size={17} />
+              <span className="popover-row-label">Files</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       <ModelSheet
         open={modelPickerOpen}
@@ -548,6 +1305,14 @@ export function SideQuestionSheet({
           setSelectedEffort(ef);
         }}
         onClose={onCloseModelPicker}
+      />
+
+      <ImageLightbox
+        image={lightboxState?.image || null}
+        gallery={lightboxState?.gallery}
+        initialIndex={lightboxState?.initialIndex}
+        onClose={closeLightbox}
+        onNotify={onNotify}
       />
     </>
   );

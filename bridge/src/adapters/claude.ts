@@ -14,6 +14,8 @@ import {
   computeLineDiffStats,
   deriveThinkingHeadline,
   estimateBase64Bytes,
+  extractUploadedFilesFromText,
+  extractUploadedVideosFromText,
   formatStepLiveStatus,
   isVisibleActivityStep,
   normalizeUploadedMediaDisplayText,
@@ -7968,11 +7970,25 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
   async askSideQuestion(nativeId: string, payload: SideQuestionPayload): Promise<SideQuestionResult> {
     const rec = this.findRecord(nativeId);
     if (!rec) throw new Error(`找不到 Claude Desktop 会话: ${nativeId}`);
-    const question = (payload.question || '').trim();
+    const rawQuestion = (payload.question || '').trim();
+    const verifiedDesktopPaths = (payload.desktopImages || [])
+      .map((r) => path.resolve(r.path || ''))
+      .filter((p) => isAllowedUploadPath(p) && fs.existsSync(p));
+    const savedImgs = [...this.persistUploadedImages(payload.images), ...verifiedDesktopPaths];
+    const uploadedFilePaths = [
+      ...extractUploadedFilesFromText(rawQuestion).map((r) => r.path),
+      ...extractUploadedVideosFromText(rawQuestion).map((r) => r.path),
+    ]
+      .filter((p): p is string => Boolean(p))
+      .map((p) => path.resolve(p))
+      .filter((p) => isAllowedUploadPath(p) && fs.existsSync(p));
+    const hasAttachments = savedImgs.length > 0 || uploadedFilePaths.length > 0;
+    const question = rawQuestion || (savedImgs.length > 0 ? CLAUDE_IMAGE_ONLY_PROMPT : '');
     if (!question) throw new Error('请输入侧边问题内容');
 
     // 1. Fast path: if a bridge claude.exe child is live, use Claude Desktop's native `side_question` control_request!
-    // It inherits the live process's model/effort, so an explicit different choice falls through to the isolated fork.
+    // It is text-only and inherits the live process's model/effort, so attachments or an explicit different
+    // model/effort choice fall through to the isolated fork (which can Read uploaded images/files cleanly).
     const active = this.activeRuns.get(rec.sessionId);
     const currentUpstreamState = this.readDesktopUpstreamState();
     const currentUpstreamSig = claudeUpstreamSignature(currentUpstreamState);
@@ -7981,6 +7997,7 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
     const wantsDifferentUpstream = Boolean(active?.upstreamSig && active.upstreamSig !== currentUpstreamSig);
     if (
       active &&
+      !hasAttachments &&
       !wantsDifferentEffort &&
       !wantsDifferentModel &&
       !wantsDifferentUpstream &&
@@ -8031,7 +8048,11 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
             .map((h) => `${h.role === 'user' ? 'User' : 'Assistant'}: ${h.content.slice(0, 800)}`)
             .join('\n')}\n\n`
         : '';
-    const prompt = `${historyCtx}[Side Question — answer concisely based on the current conversation context without modifying files]\n${question}`;
+    const imgPrefix =
+      savedImgs.length > 0
+        ? `${savedImgs.map((p) => `[Uploaded image saved at: ${p}]`).join('\n')}\n\n`
+        : '';
+    const prompt = `${historyCtx}[Side Question — answer concisely based on the current conversation context and any attached images/files without modifying files]\n${imgPrefix}${question}`;
 
     const args = [
       '--print',
@@ -8042,10 +8063,21 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
       '--output-format',
       'json',
       '--max-turns',
-      '3',
+      hasAttachments ? '6' : '3',
       '--permission-mode',
       'plan',
     ];
+    if (hasAttachments) {
+      const addDirs = new Set<string>();
+      for (const p of [...savedImgs, ...uploadedFilePaths]) {
+        const dir = path.dirname(p);
+        if (dir && fs.existsSync(dir)) addDirs.add(dir);
+      }
+      if (fs.existsSync(DEFAULT_UPLOADS_DIR)) addDirs.add(DEFAULT_UPLOADS_DIR);
+      for (const d of addDirs) {
+        args.push('--add-dir', d);
+      }
+    }
     const effectiveModel = payload.modelId || rec.model;
     const { upstream, officialSelected } = currentUpstreamState;
     const cliModel = resolveClaudeUpstreamModelId(effectiveModel, upstream, { officialSelected });
@@ -8076,6 +8108,7 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
       for (const key of Object.keys(cleanEnv)) delete spawnEnv[key];
     }
 
+    const timeoutMs = hasAttachments ? 75_000 : 60_000;
     try {
       const stdout = await new Promise<string>((resolve, reject) => {
         const child = spawn(exe, args, { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: spawnEnv });
@@ -8088,7 +8121,7 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
             child.kill();
           } catch {}
           reject(new Error('Side question 响应超时'));
-        }, 60_000);
+        }, timeoutMs);
         child.stdout?.on('data', (c: Buffer) => {
           out += outDecoder.write(c);
         });

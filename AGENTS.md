@@ -40,11 +40,11 @@
 
 ## 5. 安全与隐私
 
-- 手机端与云端：口令登录换 `HttpOnly; Secure; SameSite=Lax` 会话 Cookie（365 天）；登录限速；`npm run set-passcode` 轮换 `SESSION_SECRET` 使所有旧登录与旧配对链接失效。
+- 手机端与云端：口令登录换 `HttpOnly; Secure; SameSite=Lax` 会话 Cookie（365 天）；Durable Object 持久化登录限流（单 IP + 全局）；任意受保护接口 401 或 WS 会话失效立即自动登出回到登录页；非 bridge 的写请求强制同源 Origin 校验；`_headers` 带 HSTS；`/__media_cache/*` 对外 404 且缓存键带密钥派生命名空间；`npm run set-passcode` 轮换 `SESSION_SECRET` 使所有旧登录、旧配对链接与旧 WS 会话失效。
 - 桥与云端：独立高熵 `BRIDGE_TOKEN`，只保存在未追踪的 `.dev.vars`、Worker Secrets 与 `bridge/.env`。
 - 所有发送/新建/文件接口校验归属与参数白名单；不提供任意 shell 执行接口；日志不打印消息正文、完整 token、Cookie、口令或 API Key。
 - 不提交 `.dev.vars`、`bridge/.env`、`dist/`、`.wrangler/`、`Upload Files/`、运行日志与个人目录路径。
-- 文件预览额外信任目录通过 `MULTIAGENT_EXTRA_READ_ROOTS` 或可信 `projectPath` 配置，不要写死个人磁盘路径。
+- 文件预览额外信任目录通过 `MULTIAGENT_EXTRA_READ_ROOTS` 或可信 `projectPath` 配置，不要写死个人磁盘路径；文件夹浏览/新建必须保留对系统目录与凭据目录（`folders.ts` 的 `isBlockedFolderPath`）的拦截。
 - 仅操作本项目自己的 Cloudflare Worker/域名/R2；不触碰用户同账号其他资源。
 
 ## 6. 验证与交付

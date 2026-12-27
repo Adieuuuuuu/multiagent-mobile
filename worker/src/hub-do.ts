@@ -1300,7 +1300,7 @@ export class RelayHub {
           body.method === 'upload_pull_r2'
             ? pullTimeoutMs
             : body.method === 'ask_side_question'
-              ? 75_000
+              ? 90_000
               : body.method === 'edit_message' || body.method === 'file_preview' || body.method === 'file_pdf_page' || body.method === 'file_pdf_pages'
                 ? 60_000
                 : body.method === 'file_download_prep' || body.method === 'create_project' || body.method === 'get_step_detail'

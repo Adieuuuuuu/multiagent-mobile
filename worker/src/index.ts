@@ -1459,7 +1459,9 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
           return jsonNoStore({ error: 'Invalid JSON body' }, 400);
         }
         const question = typeof body.question === 'string' ? body.question.trim() : '';
-        if (!question) {
+        const images = sanitizeImagesParam(body.images);
+        const desktopImages = sanitizeDesktopImagesParam(body.desktopImages);
+        if (!question && images.length === 0 && desktopImages.length === 0) {
           return jsonNoStore({ error: '问题内容不能为空' }, 400);
         }
         const rawHist = Array.isArray(body.history) ? body.history : [];
@@ -1471,18 +1473,24 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
             content: typeof h.content === 'string' ? h.content.slice(0, 4000) : '',
           }))
           .filter((h) => h.content.length > 0);
+        const serialized = JSON.stringify({
+          method: 'ask_side_question',
+          params: {
+            sessionId,
+            question: question.slice(0, 48_000),
+            ...(history.length > 0 ? { history } : {}),
+            ...(typeof body.modelId === 'string' && body.modelId.trim() ? { modelId: body.modelId.trim().slice(0, 120) } : {}),
+            ...(typeof body.effort === 'string' && body.effort.trim() ? { effort: body.effort.trim().slice(0, 60) } : {}),
+            ...(images.length > 0 ? { images } : {}),
+            ...(desktopImages.length > 0 ? { desktopImages } : {}),
+          },
+        });
+        if (textEncoder.encode(serialized).byteLength > MAX_UPLOAD_PAYLOAD_BYTES) {
+          return jsonNoStore({ error: '问题或图片附件过大，请减少图片数量后重试' }, 413);
+        }
         const res = await hub.fetch('https://hub/rpc', {
           method: 'POST',
-          body: JSON.stringify({
-            method: 'ask_side_question',
-            params: {
-              sessionId,
-              question: question.slice(0, 8000),
-              ...(history.length > 0 ? { history } : {}),
-              ...(typeof body.modelId === 'string' && body.modelId.trim() ? { modelId: body.modelId.trim().slice(0, 120) } : {}),
-              ...(typeof body.effort === 'string' && body.effort.trim() ? { effort: body.effort.trim().slice(0, 60) } : {}),
-            },
-          }),
+          body: serialized,
         });
         return proxyDoJson(res);
       }

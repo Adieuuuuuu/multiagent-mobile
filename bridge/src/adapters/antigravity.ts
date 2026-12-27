@@ -8,6 +8,8 @@ import {
   computeLineDiffStats,
   deriveThinkingHeadline,
   estimateBase64Bytes,
+  extractUploadedFilesFromText,
+  extractUploadedVideosFromText,
   formatStepLiveStatus,
   normalizeUploadedMediaDisplayText,
   validateAnswerQuestionPayload,
@@ -46,6 +48,7 @@ import type {
   TaskPlanItem,
 } from '../../../shared/protocol.js';
 import { isAllowedUploadPath } from '../config.js';
+import { previewDesktopFile } from '../file-reader.js';
 import {
   ensureNewProjectDir,
   getDefaultProjectsRoot,
@@ -4279,7 +4282,120 @@ export class AntigravityAdapter implements DesktopAdapter {
 
   /** Zero-pollution native Antigravity Side Question via `GetModelResponse` RPC (works even while main turn is running!) */
   async askSideQuestion(nativeId: string, payload: SideQuestionPayload): Promise<SideQuestionResult> {
-    const question = (payload.question || '').trim();
+    const rawQuestion = (payload.question || '').trim();
+    const media: Array<{ mimeType: string; inlineData: string }> = [];
+    const seenMediaPaths = new Set<string>();
+    const MAX_INLINE_MEDIA_BYTES = 15 * 1024 * 1024;
+    const MAX_TOTAL_MEDIA_BYTES = 24 * 1024 * 1024;
+    let totalMediaBytes = 0;
+
+    for (const img of payload.images || []) {
+      if (!img?.base64) continue;
+      const bytes = estimateBase64Bytes(img.base64);
+      if (bytes <= 0 || bytes > MAX_INLINE_MEDIA_BYTES || totalMediaBytes + bytes > MAX_TOTAL_MEDIA_BYTES) continue;
+      totalMediaBytes += bytes;
+      media.push({ mimeType: img.mimeType || 'image/jpeg', inlineData: img.base64 });
+    }
+
+    for (const ref of payload.desktopImages || []) {
+      const resolved = path.resolve(ref.path || '');
+      const key = resolved.toLowerCase();
+      if (seenMediaPaths.has(key) || !isAllowedUploadPath(resolved) || !fs.existsSync(resolved)) continue;
+      try {
+        const st = fs.statSync(resolved);
+        if (!st.isFile() || st.size <= 0 || st.size > MAX_INLINE_MEDIA_BYTES || totalMediaBytes + st.size > MAX_TOTAL_MEDIA_BYTES) {
+          continue;
+        }
+        const buf = fs.readFileSync(resolved);
+        seenMediaPaths.add(key);
+        totalMediaBytes += st.size;
+        media.push({
+          mimeType: ref.mimeType || mimeFromImagePath(resolved),
+          inlineData: buf.toString('base64'),
+        });
+      } catch {
+        // skip unreadable image
+      }
+    }
+
+    // GetModelResponse is a tool-less model call: inline eligible uploaded PDFs/images/videos into `media`,
+    // and extract readable text for uploaded Office/text/large-PDF files so Antigravity can actually read them.
+    const extractedFileBlocks: string[] = [];
+    let fileTextBudget = 24_000;
+    const uploadedFileRefs = extractUploadedFilesFromText(rawQuestion);
+    const uploadedVideoRefs = extractUploadedVideosFromText(rawQuestion);
+    const uploadedRefs = [
+      ...uploadedFileRefs.map((r) => ({ ...r, isVideo: false })),
+      ...uploadedVideoRefs.map((r) => ({ ...r, isVideo: true })),
+    ];
+
+    for (const ref of uploadedRefs) {
+      if (!ref.path) continue;
+      const resolved = path.resolve(ref.path);
+      const key = resolved.toLowerCase();
+      if (seenMediaPaths.has(key) || !isAllowedUploadPath(resolved) || !fs.existsSync(resolved)) continue;
+      try {
+        const st = fs.statSync(resolved);
+        if (!st.isFile() || st.size <= 0) continue;
+        const ext = path.extname(resolved).toLowerCase();
+        const mime = (ref.mimeType || '').toLowerCase();
+        const isImage = mime.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(ext);
+        const isPdf = mime === 'application/pdf' || ext === '.pdf';
+        const isVideo = ref.isVideo || mime.startsWith('video/') || /\.(mp4|mov|webm|mkv|avi|m4v|3gp)$/i.test(ext);
+
+        if ((isImage || isPdf || isVideo) && st.size <= MAX_INLINE_MEDIA_BYTES && totalMediaBytes + st.size <= MAX_TOTAL_MEDIA_BYTES) {
+          const buf = fs.readFileSync(resolved);
+          seenMediaPaths.add(key);
+          totalMediaBytes += st.size;
+          media.push({
+            mimeType: isImage ? (mime || mimeFromImagePath(resolved)) : isPdf ? 'application/pdf' : (mime || 'video/mp4'),
+            inlineData: buf.toString('base64'),
+          });
+          continue;
+        }
+
+        if (isVideo) {
+          extractedFileBlocks.push(
+            `[Attached video "${ref.name || path.basename(resolved)}" (${Math.round(st.size / (1024 * 1024))} MB) exceeds the 15 MB inline limit for Side Question.]`
+          );
+          continue;
+        }
+
+        if (fileTextBudget > 200) {
+          const preview = await previewDesktopFile({ filePath: resolved }).catch(() => null);
+          if (preview) {
+            let body = '';
+            if (preview.text && preview.text.trim()) {
+              body = preview.text.trim();
+            } else if (preview.pdfText && preview.pdfText.trim()) {
+              body = preview.pdfText.trim();
+            } else if (preview.sheets && preview.sheets.length > 0) {
+              body = preview.sheets
+                .slice(0, 6)
+                .map((s) => {
+                  const rows = s.rows.slice(0, 80).map((r) => r.join('\t')).join('\n');
+                  return `Sheet "${s.name}":\n${rows}`;
+                })
+                .join('\n\n');
+            } else if (preview.slides && preview.slides.length > 0) {
+              body = preview.slides
+                .slice(0, 40)
+                .map((s) => `Slide ${s.index}${s.title ? ` (${s.title})` : ''}:\n${s.lines.join('\n')}`)
+                .join('\n\n');
+            }
+            if (body) {
+              const clipped = body.slice(0, Math.min(fileTextBudget, 12_000));
+              fileTextBudget -= clipped.length;
+              extractedFileBlocks.push(`--- Attached file: ${ref.name || preview.name} ---\n${clipped}`);
+            }
+          }
+        }
+      } catch {
+        // skip unreadable uploaded file
+      }
+    }
+
+    const question = rawQuestion || (media.length > 0 ? '请查看附件内容并回答' : '');
     if (!question) throw new Error('请输入侧边问题内容');
 
     const detail = await this.getSessionDetail(nativeId, { limit: 20 }).catch(() => null);
@@ -4315,6 +4431,11 @@ export class AntigravityAdapter implements DesktopAdapter {
       contextLines.join('\n'),
     ].join('\n\n');
 
+    const userPrompt =
+      extractedFileBlocks.length > 0 ? `${extractedFileBlocks.join('\n\n')}\n\n${question}` : question;
+    const hasAttachments = media.length > 0 || extractedFileBlocks.length > 0 || uploadedRefs.length > 0;
+    const timeoutMs = hasAttachments ? 75_000 : 60_000;
+
     const rawModel = payload.modelId || detail?.summary.modelId || this.readRecentModelFromState();
     const resolvedModel =
       parseOrchestratorPlannerModelId(rawModel) ||
@@ -4324,9 +4445,10 @@ export class AntigravityAdapter implements DesktopAdapter {
     const modelId = resolvedModel;
     const modelInfo = modelId ? this.modelCache.get(modelId) : undefined;
     const reqBody: Record<string, unknown> = {
-      prompt: question,
+      prompt: userPrompt,
       systemPrompt,
       ...(modelId ? { model: modelId } : {}),
+      ...(media.length > 0 ? { media } : {}),
     };
 
     let res: { response?: string };
@@ -4335,7 +4457,7 @@ export class AntigravityAdapter implements DesktopAdapter {
         'exa.language_server_pb.LanguageServerService',
         'GetModelResponse',
         reqBody,
-        { timeoutMs: 60_000 }
+        { timeoutMs }
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
@@ -4345,10 +4467,11 @@ export class AntigravityAdapter implements DesktopAdapter {
         'exa.language_server_pb.LanguageServerService',
         'GetModelResponse',
         {
-          prompt: `${systemPrompt}\n\nSide Question:\n${question}`,
+          prompt: `${systemPrompt}\n\nSide Question:\n${userPrompt}`,
           ...(modelId ? { model: modelId } : {}),
+          ...(media.length > 0 ? { media } : {}),
         },
-        { timeoutMs: 60_000 }
+        { timeoutMs }
       );
     }
 

@@ -599,6 +599,9 @@ export interface SideQuestionPayload {
   history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   modelId?: string;
   effort?: string;
+  images?: Array<{ mimeType: string; base64: string; name?: string }>;
+  /** Unlimited images pre-uploaded to Windows desktop disk via /api/uploads/* (bypasses DO 1 MiB WS limit!) */
+  desktopImages?: DesktopImageRef[];
 }
 
 export interface SideQuestionResult {
