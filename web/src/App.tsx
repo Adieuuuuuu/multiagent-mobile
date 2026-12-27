@@ -10,7 +10,7 @@ import type {
 } from '@shared/protocol';
 import { normalizeUploadedMediaDisplayText } from '@shared/format';
 import { applySnapshotPatch } from '@shared/snapshot-diff';
-import { api, type StateResponse } from './api';
+import { api, setUnauthorizedHandler, type StateResponse } from './api';
 import { AgentLogo } from './components/BrandIcons';
 import { ChatView, type PendingCreateState } from './components/ChatView';
 import { DevicesSheet, type ConnectionState } from './components/DevicesSheet';
@@ -1318,6 +1318,31 @@ export function App() {
     };
   }, [authenticated]);
 
+  // Clear in-memory state immediately whenever the server rejects our session cookie (e.g. rotated SESSION_SECRET).
+  // Use a ref for navigateHome so this callback has stable identity and never restarts the main WebSocket effect.
+  const navigateHomeRef = useRef(nav.navigateHome);
+  navigateHomeRef.current = nav.navigateHome;
+  const handleSessionUnauthorized = useCallback(() => {
+    writeAuthHint(false);
+    detailPendingRef.current = null;
+    if (wsRef.current) {
+      try {
+        wsRef.current.close();
+      } catch {}
+      wsRef.current = null;
+    }
+    setWsConnected(false);
+    setSnapshot(null);
+    setActiveDetail(null);
+    setAuthenticated(false);
+    navigateHomeRef.current();
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(handleSessionUnauthorized);
+    return () => setUnauthorizedHandler(null);
+  }, [handleSessionUnauthorized]);
+
   // 2. Fetch state + resilient auto-reconnect WebSocket + silent auto-refresh on foreground resume (#19)
   const fetchState = useCallback(async (): Promise<boolean> => {
     try {
@@ -1341,15 +1366,11 @@ export function App() {
       return false;
     } catch (err) {
       if ((err as { status?: number }).status === 401) {
-        writeAuthHint(false);
-        detailPendingRef.current = null;
-        setSnapshot(null);
-        setActiveDetail(null);
-        setAuthenticated(false);
+        handleSessionUnauthorized();
       }
       return false;
     }
-  }, [syncUnreadFromSessions, applyBridgeOnline, applyServerSnapshot]);
+  }, [syncUnreadFromSessions, applyBridgeOnline, applyServerSnapshot, handleSessionUnauthorized]);
 
   useEffect(() => {
     if (!authenticated) return;
@@ -1677,6 +1698,18 @@ export function App() {
         if (!closed) {
           const delay = BACKOFF_MS[Math.min(reconnectAttempt, BACKOFF_MS.length - 1)];
           reconnectAttempt++;
+          // Browser WebSocket hides HTTP 401 on failed handshakes; probe authStatus once on the first
+          // failed reconnect while online so rotated SESSION_SECRET kicks open PWAs back to login immediately.
+          if (reconnectAttempt === 2 && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+            void api
+              .authStatus()
+              .then((st) => {
+                if (!closed && st && st.authenticated === false) {
+                  handleSessionUnauthorized();
+                }
+              })
+              .catch(() => {});
+          }
           if (reconnectAttempt <= 2) {
             startConnectGrace(8000);
           }

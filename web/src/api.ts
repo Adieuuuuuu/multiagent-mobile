@@ -36,6 +36,18 @@ export interface StateResponse {
 }
 
 let activeWriteRequests = 0;
+let unauthorizedHandler: (() => void) | null = null;
+
+/** Register a global handler invoked whenever any authenticated API call returns HTTP 401. */
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn;
+}
+
+function notifyUnauthorizedIfNeeded(status: number, url: string): void {
+  if (status !== 401) return;
+  if (url === '/api/auth/login' || url.startsWith('/api/auth/login?')) return;
+  unauthorizedHandler?.();
+}
 
 /** True while a mutation/upload request is in flight (used to defer SW-triggered reloads safely). */
 export function isAppBusy(): boolean {
@@ -92,6 +104,7 @@ async function reqJson<T>(url: string, init?: RequestInit, timeoutMs = 35000): P
       data = {};
     }
     if (!res.ok) {
+      notifyUnauthorizedIfNeeded(res.status, url);
       const errMsg = (data as { error?: string }).error || `请求失败 (${res.status})`;
       const err = new Error(errMsg) as Error & { status?: number };
       err.status = res.status;
@@ -375,6 +388,7 @@ export const api = {
           data = JSON.parse(xhr.responseText || '{}');
         } catch {}
         if (xhr.status < 200 || xhr.status >= 300 || !data.ok || !data.data) {
+          notifyUnauthorizedIfNeeded(xhr.status, '/api/uploads/r2/part');
           reject(new Error(data.error || `R2 分片上传失败 (${xhr.status})`));
           return;
         }
@@ -461,6 +475,7 @@ export const api = {
           data = JSON.parse(xhr.responseText || '{}');
         } catch {}
         if (xhr.status < 200 || xhr.status >= 300 || !data.ok || !data.data) {
+          notifyUnauthorizedIfNeeded(xhr.status, `/api/uploads/${encodeURIComponent(uploadId)}/chunk`);
           reject(new Error(data.error || `分片上传失败 (${xhr.status})`));
           return;
         }
