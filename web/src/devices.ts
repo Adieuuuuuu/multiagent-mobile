@@ -15,7 +15,7 @@ export const LOCAL_DEVICE_ID = 'local';
 
 export interface SavedDevice {
   id: string;
-  /** Origin without a trailing slash, e.g. https://multiagent-guangguang.adiecloud.com */
+  /** Origin without a trailing slash, e.g. https://multiagent-b.example.com */
   url: string;
   label: string;
   addedAt: number;

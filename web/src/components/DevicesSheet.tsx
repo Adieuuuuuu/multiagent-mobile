@@ -215,7 +215,7 @@ export function DevicesSheet({
               autoCorrect="off"
               spellCheck={false}
               autoComplete="off"
-              placeholder="https://multiagent-xxx.adiecloud.com"
+              placeholder="https://multiagent-b.example.com"
               aria-label="电脑网址"
               data-testid="device-connect-url"
               value={deviceUrl}
@@ -261,7 +261,7 @@ export function DevicesSheet({
               </button>
             </div>
             <div className="device-connect-hint">
-              仅支持同一主域名下的 MultiAgent 实例（例如 *.adiecloud.com）；口令只用于登录，不会保存在本机。
+              仅支持同一主域名下的 MultiAgent 实例（例如 *.example.com）；口令只用于登录，不会保存在本机。
             </div>
           </form>
         )}

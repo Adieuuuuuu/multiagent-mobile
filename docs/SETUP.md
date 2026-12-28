@@ -119,7 +119,7 @@ npm run pair -- --url https://<你的域名>
 | `MULTIAGENT_UPLOAD_DIR` | 手机上传落盘目录，默认 `<仓库根>/Upload Files`（进程环境变量） | 本地配置 |
 | `MULTIAGENT_CACHE_DIR` | 预览缓存目录，默认 `<Upload Files>/.cache`（进程环境变量） | 本地配置 |
 | `MULTIAGENT_EXTRA_READ_ROOTS` | 文件预览额外信任的绝对目录，多个用系统路径分隔符（`;` / `:`）分隔；可在 `bridge/.env` 或进程环境变量设置 | 本地配置 |
-| `DEVICE_ALLOWED_ORIGINS` | 可选，逗号分隔的精确 Origin（如 `https://other.adiecloud.com`），允许这些来源的 MultiAgent PWA 登录并切换到本实例；写入 `.dev.vars` 后执行 `npx wrangler secret bulk .dev.vars --name <Worker 名>` 生效 | 否（仅 Secret） |
+| `DEVICE_ALLOWED_ORIGINS` | 可选，逗号分隔的精确 Origin（如 `https://other.example.com`），允许这些来源的 MultiAgent PWA 登录并切换到本实例；写入 `.dev.vars` 后执行 `npx wrangler secret bulk .dev.vars --name <Worker 名>` 生效 | 否（仅 Secret） |
 
 ---
 
