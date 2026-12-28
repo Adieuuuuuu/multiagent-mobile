@@ -46,6 +46,7 @@ Cloudflare Worker + Durable Object（RelayHub，WebSocket Hibernation API）
 - 同一 PWA 壳子（当前域名）可以在浏览器内保存多台 MultiAgent 电脑：`web/src/devices.ts` 在 localStorage 保存设备列表（URL、显示名）与当前激活设备（`agm_devices_v1`），**不保存口令**。
 - 激活远程设备后，`web/src/api.ts` 的 REST / XHR 分片上传、`App.tsx` 的 WebSocket、媒体 `<img>`（重写 `/api/media/...` 相对地址）都改为指向该设备 Origin；切换会整页重载并沿用当前 PWA 壳子。登录通过跨源 `fetch(..., { credentials: 'include' })` 获取目标实例的 host-only Cookie；仅支持同一主域名下的 HTTPS 子域（`SameSite=Lax` 约束），跨站域名在 UI 层直接拒绝。
 - 目标 Worker 必须在 `DEVICE_ALLOWED_ORIGINS` 中列出调用方 Origin；未配置时跨源预检直接 403（fail closed）。每个实例的 `BRIDGE_TOKEN`、`SESSION_SECRET`、桌面桥与 Durable Object 仍完全独立。
+- `web/public/_headers` 的 CSP 为 `img-src`/`media-src` 放行 `https:`（`connect-src` 已允许 `https:`/`wss:`），以便远程设备的图片/视频缩略图与全图正常加载；其余脚本/样式/字体仍限同源。
 
 ## 3. PWA 规范
 
