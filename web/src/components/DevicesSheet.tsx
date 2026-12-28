@@ -203,7 +203,7 @@ export function DevicesSheet({
             }}
           >
             <IconPlus size={17} />
-            <span>Connect a Computer...</span>
+            <span>Connect a Computer</span>
           </button>
         ) : (
           <form className="device-connect-form" data-testid="device-connect-form" onSubmit={handleConnect}>

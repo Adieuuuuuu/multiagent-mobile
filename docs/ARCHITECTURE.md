@@ -51,7 +51,7 @@ Cloudflare Worker + Durable Object（RelayHub，WebSocket Hibernation API）
 ## 3. PWA 规范
 
 - `web/public/manifest.webmanifest`：显式 `id`、`start_url`、`scope`、`display: standalone`，拆分为 `any` 与 `maskable` 两套 `192x192` / `512x512` PNG 图标，另有 `apple-touch-icon.png` 与 PNG favicon。
-- `web/public/sw.js`（当前缓存版本 `multiagent-mobile-v67`）：`DOMContentLoaded` 立即注册；**永不缓存 `/api/*`**；导航请求网络优先（失败回退缓存壳）；静态资源 stale-while-revalidate；构建时由 `vite.config.ts` 注入 hashed JS/CSS 预缓存；`activate` 清理旧缓存；`push` 事件吞掉遗留推送并退订；新 SW 接管触发的 reload 仅在页面不可见且无写请求时执行。
+- `web/public/sw.js`（当前缓存版本 `multiagent-mobile-v68`）：`DOMContentLoaded` 立即注册；**永不缓存 `/api/*`**；导航请求网络优先（失败回退缓存壳）；静态资源 stale-while-revalidate；构建时由 `vite.config.ts` 注入 hashed JS/CSS 预缓存；`activate` 清理旧缓存；`push` 事件吞掉遗留推送并退订；新 SW 接管触发的 reload 仅在页面不可见且无写请求时执行。
 - 前端零外部 CDN 与境外字体依赖，全部系统字体栈与本地内联 SVG / PNG。
 
 ## 4. 文件与媒体通道

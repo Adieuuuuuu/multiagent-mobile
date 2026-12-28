@@ -32,7 +32,7 @@
 
 ![New conversation](showcase/new-chat-light.png)
 
-相关组件：`web/src/components/DevicesSheet.tsx`（Devices 弹层：当前主机在线状态、Desktop Agents、已保存 Computers 列表与 `Connect a Computer...` 跨实例切换表单）；`web/src/components/SideQuestionSheet.tsx`（不打断主回合的侧边提问，支持图片/视频/文件附件、剪贴板粘贴与分层 `BottomSheet`，复用相同的文件卡片、`FileTypeIcon`、大图灯箱与文件预览）。
+相关组件：`web/src/components/DevicesSheet.tsx`（Devices 弹层：当前主机在线状态、Desktop Agents、已保存 Computers 列表与 `Connect a Computer` 跨实例切换表单）；`web/src/components/SideQuestionSheet.tsx`（不打断主回合的侧边提问，支持图片/视频/文件附件、剪贴板粘贴与分层 `BottomSheet`，复用相同的文件卡片、`FileTypeIcon`、大图灯箱与文件预览）。
 
 ---
 
@@ -116,8 +116,8 @@
 - **颜色**：严格黑白/中性灰。只允许三类语义色：可点击链接蓝 `--link`、代码 diff 增删红绿 `--diff-add/--diff-del`、危险/错误与状态语义色 `--danger/--warn/--ok`；厂商/模型 Logo 与文件类型图标是唯一保留彩色的图形资产。Tokens 在 `web/src/styles/tokens.css`，组件样式在 `web/src/styles/app.css`。
 - **字体**：只用系统字体栈与等宽系统字体，**禁止** `fonts.googleapis.com` 等境外字体/脚本/图片 CDN。
 - **形状与容器**：图标/图形直接展示，不额外套灰色圆角框；面板、弹层、输入框、弹窗复用现有 `BottomSheet`、`.panel`、`.composer-dock` 等类名与 tokens。
-- **多电脑切换**：`Devices → Connect a Computer...` 输入另一台同站点 MultiAgent 的网址 + 口令即可切换；设备注册与媒体 URL 重写位于 `web/src/devices.ts`，仅使用精确 Origin 白名单 `DEVICE_ALLOWED_ORIGINS`。
-- **PWA**：`web/public/manifest.webmanifest`（显式 `id`、`start_url`、`scope`、`display: standalone`、`any`/`maskable` 拆分图标）、`web/public/sw.js`（`DOMContentLoaded` 注册、永不缓存 `/api/*`、网络优先导航、hashed 资源预缓存；当前版本 `multiagent-mobile-v67`）、`web/index.html`（预绘制主题与独立 PWA 视口引导）。
+- **多电脑切换**：`Devices → Connect a Computer` 输入另一台同站点 MultiAgent 的网址 + 口令即可切换；设备注册与媒体 URL 重写位于 `web/src/devices.ts`，仅使用精确 Origin 白名单 `DEVICE_ALLOWED_ORIGINS`。
+- **PWA**：`web/public/manifest.webmanifest`（显式 `id`、`start_url`、`scope`、`display: standalone`、`any`/`maskable` 拆分图标）、`web/public/sw.js`（`DOMContentLoaded` 注册、永不缓存 `/api/*`、网络优先导航、hashed 资源预缓存；当前版本 `multiagent-mobile-v68`）、`web/index.html`（预绘制主题与独立 PWA 视口引导）。
 - **必须保持的体验红线**：见 [`UX-BASELINES.md`](UX-BASELINES.md)（刷新 1–2 秒、首屏不二次转圈、进入会话不闪烁、动作后状态防回写、图片大图手势、文件卡片、宽屏双栏、黑白单色等）。
 - **自定义范围**：如果只是想换成自己的名字/标题，改 `NewChatView.tsx` 的 `getGreeting()`、`web/public/manifest.webmanifest` 的名称与 `web/public/icons/` 图标即可；**不要重写页面结构或引入外部 UI 框架**。
 

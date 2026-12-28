@@ -135,7 +135,7 @@ npm run pair -- --url https://<你的域名>
    DEVICE_ALLOWED_ORIGINS=https://a.example.com
    ```
    然后分别执行 `npx wrangler secret bulk .dev.vars --name <各自 Worker 名>` 并部署对应 Worker 新代码。
-2. 在任一实例的 `Devices` 弹层点击 `Connect a Computer...`，输入另一实例的网址（如 `https://b.example.com`）和它的登录口令 → 自动登录并切换到那台电脑；`Devices` 中会列出已保存电脑，可随时切换或移除。
+2. 在任一实例的 `Devices` 弹层点击 `Connect a Computer`，输入另一实例的网址（如 `https://b.example.com`）和它的登录口令 → 自动登录并切换到那台电脑；`Devices` 中会列出已保存电脑，可随时切换或移除。
 3. 约束：登录 Cookie 为 host-only + `SameSite=Lax`，因此当前只支持**同一主域名下的 HTTPS 子域**（如 `*.example.com`）互相切换；不支持跨站域名。口令只用于本次登录换取目标实例的 365 天 Cookie，不会保存在当前设备；浏览器仍会为各自站点保留 Cookie。切换后 API、WebSocket、媒体图片与分片上传都指向当前选中的电脑，桌面桥无需重启或改动。
 
 ---
@@ -169,7 +169,7 @@ npm run smoke:adapters   # 只读检查三端桌面端（需要对应桌面端�
 - `https://<域名>/api/health` 返回 `{"ok":true,"service":"multiagent-mobile",...}`
 - 未登录访问 `https://<域名>/api/state` 返回 401，且响应带 `X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`
 - `https://<域名>/__media_cache/v2/x` 返回 404（内部缓存命名空间不对外暴露）；跨源 `Origin` 的 `POST /api/auth/login` 返回 403
-- `/manifest.webmanifest` 与 `/sw.js` 返回 200，`sw.js` 含 `multiagent-mobile-v67`（或你修改后的版本号）
+- `/manifest.webmanifest` 与 `/sw.js` 返回 200，`sw.js` 含 `multiagent-mobile-v68`（或你修改后的版本号）
 - `npm run bridge:status` 的 health 显示 `cloudConnected: true`；手机打开配对链接能登录、看到真实会话列表并打开真实会话
 - 需要写测试时（发送消息/新建会话）必须先征得用户明确同意，且只写入用户指定的测试会话/项目
 
