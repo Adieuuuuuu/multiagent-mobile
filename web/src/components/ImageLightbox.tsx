@@ -481,7 +481,7 @@ function LightboxContent({
   const handleShare = async () => {
     try {
       if (navigator.share) {
-        const res = await fetch(safeDataUrl, { credentials: 'same-origin' });
+        const res = await fetch(safeDataUrl, { credentials: 'include' });
         const blob = await res.blob();
         const file = new File([blob], fileName, { type: blob.type || currentImage.mimeType || 'image/png' });
         if (navigator.canShare?.({ files: [file] })) {

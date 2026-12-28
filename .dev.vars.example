@@ -10,3 +10,7 @@ BRIDGE_TOKEN=change-me-random-64-hex
 # CODEX_WS_URL=ws://127.0.0.1:14567
 # MULTIAGENT_PROJECTS_ROOT=C:\Users\you\Agent\Projects
 # MULTIAGENT_EXTRA_READ_ROOTS=D:\MyExtraFolder
+
+# Optional multi-computer switching: exact comma-separated origins allowed to log in to and switch
+# to this instance from another MultiAgent PWA (same-site HTTPS subdomains recommended).
+# DEVICE_ALLOWED_ORIGINS=https://other-instance.example.com

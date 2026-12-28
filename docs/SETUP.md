@@ -119,6 +119,24 @@ npm run pair -- --url https://<你的域名>
 | `MULTIAGENT_UPLOAD_DIR` | 手机上传落盘目录，默认 `<仓库根>/Upload Files`（进程环境变量） | 本地配置 |
 | `MULTIAGENT_CACHE_DIR` | 预览缓存目录，默认 `<Upload Files>/.cache`（进程环境变量） | 本地配置 |
 | `MULTIAGENT_EXTRA_READ_ROOTS` | 文件预览额外信任的绝对目录，多个用系统路径分隔符（`;` / `:`）分隔；可在 `bridge/.env` 或进程环境变量设置 | 本地配置 |
+| `DEVICE_ALLOWED_ORIGINS` | 可选，逗号分隔的精确 Origin（如 `https://other.adiecloud.com`），允许这些来源的 MultiAgent PWA 登录并切换到本实例；写入 `.dev.vars` 后执行 `npx wrangler secret bulk .dev.vars --name <Worker 名>` 生效 | 否（仅 Secret） |
+
+---
+
+### 4.1 多电脑切换（Devices / Connect a Computer，可选）
+
+同一套 PWA 支持在浏览器内保存并切换多台 MultiAgent 电脑，**不需要更换 App 或跳转网页**：
+
+1. 在两台实例各自的 `.dev.vars` 增加 `DEVICE_ALLOWED_ORIGINS`（互相填对方的精确 Origin）：
+   ```dotenv
+   # 实例 A 的 .dev.vars：允许实例 B 的 PWA 切到 A
+   DEVICE_ALLOWED_ORIGINS=https://b.example.com
+   # 实例 B 的 .dev.vars：允许实例 A 的 PWA 切到 B
+   DEVICE_ALLOWED_ORIGINS=https://a.example.com
+   ```
+   然后分别执行 `npx wrangler secret bulk .dev.vars --name <各自 Worker 名>` 并部署对应 Worker 新代码。
+2. 在任一实例的 `Devices` 弹层点击 `Connect a Computer...`，输入另一实例的网址（如 `https://b.example.com`）和它的登录口令 → 自动登录并切换到那台电脑；`Devices` 中会列出已保存电脑，可随时切换或移除。
+3. 约束：登录 Cookie 为 host-only + `SameSite=Lax`，因此当前只支持**同一主域名下的 HTTPS 子域**（如 `*.example.com`）互相切换；不支持跨站域名。口令只用于本次登录换取目标实例的 365 天 Cookie，不会保存在当前设备；浏览器仍会为各自站点保留 Cookie。切换后 API、WebSocket、媒体图片与分片上传都指向当前选中的电脑，桌面桥无需重启或改动。
 
 ---
 
@@ -151,7 +169,7 @@ npm run smoke:adapters   # 只读检查三端桌面端（需要对应桌面端�
 - `https://<域名>/api/health` 返回 `{"ok":true,"service":"multiagent-mobile",...}`
 - 未登录访问 `https://<域名>/api/state` 返回 401，且响应带 `X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`
 - `https://<域名>/__media_cache/v2/x` 返回 404（内部缓存命名空间不对外暴露）；跨源 `Origin` 的 `POST /api/auth/login` 返回 403
-- `/manifest.webmanifest` 与 `/sw.js` 返回 200，`sw.js` 含 `multiagent-mobile-v62`（或你修改后的版本号）
+- `/manifest.webmanifest` 与 `/sw.js` 返回 200，`sw.js` 含 `multiagent-mobile-v67`（或你修改后的版本号）
 - `npm run bridge:status` 的 health 显示 `cloudConnected: true`；手机打开配对链接能登录、看到真实会话列表并打开真实会话
 - 需要写测试时（发送消息/新建会话）必须先征得用户明确同意，且只写入用户指定的测试会话/项目
 

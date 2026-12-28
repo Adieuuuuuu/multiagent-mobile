@@ -1,11 +1,13 @@
 import { memo, useState, type ReactNode } from 'react';
+import { copyTextToClipboard } from '../clipboard';
 import { AlertTypeIcon, FileTypeIcon, IconCheck, IconCopy, type MarkdownAlertKind } from './BrandIcons';
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
 
-  const handleCopy = () => {
-    navigator.clipboard?.writeText(code).catch(() => {});
+  const handleCopy = async () => {
+    const ok = await copyTextToClipboard(code);
+    if (!ok) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 1600);
   };
@@ -578,14 +580,21 @@ function MarkdownBodyImpl({
   text,
   onOpenLink,
   onOpenFilePath,
+  selectable = false,
 }: {
   text: string;
   onOpenLink?: (url: string) => void;
   onOpenFilePath?: (filePath: string) => void;
+  /** Opt this rendered reply into native text selection & OS copy menu (conversation messages only). */
+  selectable?: boolean;
 }) {
   if (!text) return null;
   const lines = text.replace(/\r\n/g, '\n').split('\n');
-  return <div className="md-body">{parseMarkdownBlocks(lines, onOpenLink, onOpenFilePath, 0)}</div>;
+  return (
+    <div className="md-body" data-selectable-text={selectable ? 'true' : undefined}>
+      {parseMarkdownBlocks(lines, onOpenLink, onOpenFilePath, 0)}
+    </div>
+  );
 }
 
 /** Memoized so streaming updates / 1s timers only re-parse markdown when the text itself changes. */

@@ -82,6 +82,12 @@ export interface UnreadSyncState {
   seeded: boolean;
   /** After a phone-side read: ignore authoritative unread=true frames until this time (stale pre-read snapshots). */
   readSuppressedUntil: Map<string, number>;
+  /**
+   * The session's `updatedAt` observed when the phone marked it read. While the suppression window is active,
+   * an authoritative unread=true frame whose `updatedAt` advanced past this baseline is a genuine new reply
+   * (a stale pre-read snapshot keeps the old `updatedAt`), so it must not be swallowed by the window.
+   */
+  readBaselineUpdatedAt: Map<string, number>;
   /** After "Mark as Unread": keep the local dot until the authoritative snapshot agrees or this time passes. */
   unreadHoldUntil: Map<string, number>;
 }
@@ -91,6 +97,7 @@ export function createUnreadSyncState(): UnreadSyncState {
     statuses: new Map(),
     seeded: false,
     readSuppressedUntil: new Map(),
+    readBaselineUpdatedAt: new Map(),
     unreadHoldUntil: new Map(),
   };
 }
@@ -134,7 +141,10 @@ export function mergeUnreadIdsFromSessions(
 ): { unreadIds: Set<string>; changed: boolean } {
   const { currentChatId, now, state } = opts;
   for (const [id, until] of state.readSuppressedUntil.entries()) {
-    if (now >= until) state.readSuppressedUntil.delete(id);
+    if (now >= until) {
+      state.readSuppressedUntil.delete(id);
+      state.readBaselineUpdatedAt.delete(id);
+    }
   }
   for (const [id, until] of state.unreadHoldUntil.entries()) {
     if (now >= until) state.unreadHoldUntil.delete(id);
@@ -155,8 +165,17 @@ export function mergeUnreadIdsFromSessions(
       state.unreadHoldUntil.delete(s.id);
       if (currentChatId === s.id) continue;
       const freshCompletion = freshCompletions.has(s.id);
-      if (!freshCompletion && now < (state.readSuppressedUntil.get(s.id) || 0)) continue;
-      if (freshCompletion) state.readSuppressedUntil.delete(s.id);
+      const suppressionActive = now < (state.readSuppressedUntil.get(s.id) || 0);
+      if (!freshCompletion && suppressionActive) {
+        const baseline = state.readBaselineUpdatedAt.get(s.id);
+        // A frame whose session activity is newer than the read-time baseline is a real new reply,
+        // never the stale pre-read snapshot the suppression window exists to ignore.
+        if (baseline === undefined || s.updatedAt <= baseline) continue;
+      }
+      if (freshCompletion || suppressionActive) {
+        state.readSuppressedUntil.delete(s.id);
+        state.readBaselineUpdatedAt.delete(s.id);
+      }
       if (!next.has(s.id)) {
         next.add(s.id);
         changed = true;
@@ -174,6 +193,7 @@ export function mergeUnreadIdsFromSessions(
   for (const id of newlyCompleted) {
     if (id === currentChatId || hasAuthoritative(id)) continue;
     state.readSuppressedUntil.delete(id);
+    state.readBaselineUpdatedAt.delete(id);
     state.unreadHoldUntil.delete(id);
     if (!next.has(id)) {
       next.add(id);

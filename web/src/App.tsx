@@ -11,6 +11,7 @@ import type {
 import { normalizeUploadedMediaDisplayText } from '@shared/format';
 import { applySnapshotPatch } from '@shared/snapshot-diff';
 import { api, setUnauthorizedHandler, type StateResponse } from './api';
+import { getWebSocketUrlFor, resolveDeviceMediaUrls } from './devices';
 import { AgentLogo } from './components/BrandIcons';
 import { ChatView, type PendingCreateState } from './components/ChatView';
 import { DevicesSheet, type ConnectionState } from './components/DevicesSheet';
@@ -291,11 +292,15 @@ export function App() {
   // in flight), and the "Mark as Unread" hold until the authoritative snapshot agrees.
   const unreadSyncStateRef = useRef(createUnreadSyncState());
   const readSuppressedUntil = unreadSyncStateRef.current.readSuppressedUntil;
+  const readBaselineUpdatedAt = unreadSyncStateRef.current.readBaselineUpdatedAt;
   const unreadHoldUntil = unreadSyncStateRef.current.unreadHoldUntil;
+  const unreadSuppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const syncUnreadFromSessionsRef = useRef<((sessions: SessionSummary[] | undefined) => void) | null>(null);
 
   const markSessionUnread = useCallback((sid: string) => {
     if (viewRef.current.kind === 'chat' && viewRef.current.sessionId === sid) return;
     readSuppressedUntil.delete(sid);
+    readBaselineUpdatedAt.delete(sid);
     setUnreadIds((prev) => {
       if (prev.has(sid)) return prev;
       const next = new Set(prev);
@@ -311,8 +316,12 @@ export function App() {
     (sids: string[], opts?: { allNotifications?: boolean; ttlMs?: number }) => {
       if (sids.length === 0) return;
       const until = Date.now() + (opts?.ttlMs ?? READ_SUPPRESS_TTL_MS);
+      const serverSessions = serverSnapshotRef.current?.sessions || [];
       for (const sid of sids) {
         readSuppressedUntil.set(sid, until);
+        const current = serverSessions.find((s) => s.id === sid);
+        if (current) readBaselineUpdatedAt.set(sid, current.updatedAt);
+        else readBaselineUpdatedAt.delete(sid);
         unreadHoldUntil.delete(sid);
       }
       if (opts?.allNotifications) {
@@ -405,6 +414,10 @@ export function App() {
     () => () => {
       for (const timer of readTrailingTimerRef.current.values()) clearTimeout(timer);
       readTrailingTimerRef.current.clear();
+      if (unreadSuppressTimerRef.current) {
+        clearTimeout(unreadSuppressTimerRef.current);
+        unreadSuppressTimerRef.current = null;
+      }
     },
     []
   );
@@ -452,9 +465,27 @@ export function App() {
         const viewing = sessions.find((s) => s.id === currentChatId);
         if (viewing && viewing.unread === true) syncViewedReadToHost(currentChatId, { forceNow: true });
       }
+      // Re-evaluate once the shortest read-suppression window expires: an authoritative unread=true snapshot may
+      // have landed inside the window and no further snapshot push may come, which used to leave the dot missing.
+      if (unreadSuppressTimerRef.current) {
+        clearTimeout(unreadSuppressTimerRef.current);
+        unreadSuppressTimerRef.current = null;
+      }
+      let earliestUntil = Infinity;
+      for (const until of state.readSuppressedUntil.values()) {
+        if (until > now && until < earliestUntil) earliestUntil = until;
+      }
+      if (earliestUntil !== Infinity) {
+        unreadSuppressTimerRef.current = setTimeout(() => {
+          unreadSuppressTimerRef.current = null;
+          const raw = serverSnapshotRef.current;
+          if (raw && raw.sessions.length > 0) syncUnreadFromSessionsRef.current?.(raw.sessions);
+        }, earliestUntil - now + 100);
+      }
     },
     [syncViewedReadToHost]
   );
+  syncUnreadFromSessionsRef.current = syncUnreadFromSessions;
 
   // Keep recently sent local preview attachments across all incoming detail snapshots until the bridge persists them.
   const sentAttachmentOverlayRef = useRef<Map<string, SentAttachmentOverlay[]>>(new Map());
@@ -1101,7 +1132,8 @@ export function App() {
     const safeAreaProbe = iosStandalone ? createSafeAreaTopProbe() : null;
     // Native-app long-press & text-selection hygiene (paired with global user-select: none in app.css):
     // suppress browser text-selection callouts & system context menus on chrome across ALL devices
-    // (Android, iOS, PWA), while keeping native edit/paste menus working inside inputs & textareas.
+    // (Android, iOS, PWA), while keeping native edit/paste menus working inside inputs & textareas and
+    // native copy/selection inside conversation message text (user bubbles + assistant replies).
     if (iosTouch) {
       document.documentElement.dataset.iosTouch = 'true';
     } else {
@@ -1109,8 +1141,16 @@ export function App() {
     }
     const onGlobalContextMenu = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && typeof target.closest === 'function' && target.closest('input, textarea, [contenteditable]')) {
-        return;
+      if (target && typeof target.closest === 'function') {
+        if (target.closest('input, textarea, [contenteditable]')) return;
+        // Selectable message text allows the OS copy menu, but embedded controls (code copy button,
+        // local-image pill, file-link chips) stay native-app suppressed like all other chrome.
+        if (
+          target.closest('.chat-scroll [data-selectable-text]') &&
+          !target.closest('button, [role="button"]')
+        ) {
+          return;
+        }
       }
       e.preventDefault();
     };
@@ -1523,8 +1563,7 @@ export function App() {
       if (!connectGraceTimer && !wsTimedOut) {
         startConnectGrace(8000);
       }
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/api/ws`);
+      const ws = new WebSocket(getWebSocketUrlFor('/api/ws'));
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -1561,7 +1600,7 @@ export function App() {
         }
         let msg: HubToClientMessage;
         try {
-          msg = JSON.parse(ev.data) as HubToClientMessage;
+          msg = resolveDeviceMediaUrls(JSON.parse(ev.data) as HubToClientMessage);
         } catch {
           return;
         }

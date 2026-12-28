@@ -32,7 +32,7 @@ Cloudflare Worker + Durable Object（RelayHub，WebSocket Hibernation API）
   - `npm run set-passcode` 轮换 `SESSION_SECRET`（并默认重新生成口令），所有历史 Cookie 与旧配对链接立即失效。
   - 任意受保护接口返回 401（含 XHR 分片上传）时，前端 `setUnauthorizedHandler` 立即清空内存快照/详情/WS 并切回登录页（排除登录接口自身 401）；WebSocket 在线重连失败时探测 `authStatus`，旧会话被踢后即使页面未操作也会自动登出。
 - **桌面桥鉴权**：独立高熵 `BRIDGE_TOKEN`，仅保存在未追踪的 `.dev.vars`、Cloudflare Worker Secrets 与 `bridge/.env`；Worker 用常量时间比较校验 `Authorization: Bearer`。
-- **CSRF / HSTS / 响应头**：所有非 `/api/bridge/*` 的 `POST`/`PUT`/`DELETE` 强制同源 `Origin` 校验（跨源 403）；`web/public/_headers` 带 `Strict-Transport-Security: max-age=31536000; includeSubDomains`；API JSON 响应统一 `X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff`。
+- **CSRF / CORS / HSTS / 响应头**：所有非 `/api/bridge/*` 的 `POST`/`PUT`/`DELETE` 强制 `Origin` 校验：只允许同源，或精确列在 Worker Secret `DEVICE_ALLOWED_ORIGINS`（逗号分隔）中的来源，其余跨源 403。跨源允许时，`/api/*` 的 `OPTIONS` 预检与响应会返回精确 `Access-Control-Allow-Origin` + `Access-Control-Allow-Credentials: true` + `Vary: Origin`，绝不使用通配符；`/api/ws` 的来源校验同样允许该白名单。`web/public/_headers` 带 `Strict-Transport-Security: max-age=31536000; includeSubDomains`；API JSON 响应统一 `X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff`。
 - **边缘缓存隔离**：`/__media_cache/*` 强制走 Worker 并对外返回 404；缓存键带 `SESSION_SECRET` 派生的 24 位 hex 命名空间（随密钥轮换自动失效）。
 - **参数白名单与边界**：
   - Worker 校验 `agent` 枚举、`sessionId` 前缀格式（`^(antigravity|claude|codex):[^\s/\\]{1,180}$`）、上传/媒体/R2 key 的格式与大小上限。
@@ -41,10 +41,16 @@ Cloudflare Worker + Durable Object（RelayHub，WebSocket Hibernation API）
 - **Web Push 已禁用**：系统通知推送关闭；`/api/push/vapid-public-key`、`/api/push/subscribe` 返回 410，`/api/push/test` 禁用；提醒走应用内可点击胶囊（`alert_event`）。`worker/src/web-push.ts` 与 `push_subs_v1` 为遗留死代码。
 - **自定义域名**：`wrangler.jsonc` 省略 `routes`，由 Cloudflare 控制台绑定，避免部署时覆盖其他路由。
 
+### 2.1 多电脑切换（Devices）
+
+- 同一 PWA 壳子（当前域名）可以在浏览器内保存多台 MultiAgent 电脑：`web/src/devices.ts` 在 localStorage 保存设备列表（URL、显示名）与当前激活设备（`agm_devices_v1`），**不保存口令**。
+- 激活远程设备后，`web/src/api.ts` 的 REST / XHR 分片上传、`App.tsx` 的 WebSocket、媒体 `<img>`（重写 `/api/media/...` 相对地址）都改为指向该设备 Origin；切换会整页重载并沿用当前 PWA 壳子。登录通过跨源 `fetch(..., { credentials: 'include' })` 获取目标实例的 host-only Cookie；仅支持同一主域名下的 HTTPS 子域（`SameSite=Lax` 约束），跨站域名在 UI 层直接拒绝。
+- 目标 Worker 必须在 `DEVICE_ALLOWED_ORIGINS` 中列出调用方 Origin；未配置时跨源预检直接 403（fail closed）。每个实例的 `BRIDGE_TOKEN`、`SESSION_SECRET`、桌面桥与 Durable Object 仍完全独立。
+
 ## 3. PWA 规范
 
 - `web/public/manifest.webmanifest`：显式 `id`、`start_url`、`scope`、`display: standalone`，拆分为 `any` 与 `maskable` 两套 `192x192` / `512x512` PNG 图标，另有 `apple-touch-icon.png` 与 PNG favicon。
-- `web/public/sw.js`（当前缓存版本 `multiagent-mobile-v62`）：`DOMContentLoaded` 立即注册；**永不缓存 `/api/*`**；导航请求网络优先（失败回退缓存壳）；静态资源 stale-while-revalidate；构建时由 `vite.config.ts` 注入 hashed JS/CSS 预缓存；`activate` 清理旧缓存；`push` 事件吞掉遗留推送并退订；新 SW 接管触发的 reload 仅在页面不可见且无写请求时执行。
+- `web/public/sw.js`（当前缓存版本 `multiagent-mobile-v67`）：`DOMContentLoaded` 立即注册；**永不缓存 `/api/*`**；导航请求网络优先（失败回退缓存壳）；静态资源 stale-while-revalidate；构建时由 `vite.config.ts` 注入 hashed JS/CSS 预缓存；`activate` 清理旧缓存；`push` 事件吞掉遗留推送并退订；新 SW 接管触发的 reload 仅在页面不可见且无写请求时执行。
 - 前端零外部 CDN 与境外字体依赖，全部系统字体栈与本地内联 SVG / PNG。
 
 ## 4. 文件与媒体通道

@@ -5716,30 +5716,38 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
   }
 
   private updateDesktopMetadata(rec: ClaudeDesktopRecord, patch: Record<string, unknown>): boolean {
-    try {
-      // Re-read current disk JSON first so concurrent desktop/mobile renames or archives are never clobbered by stale rec.raw!
-      let latestRaw: Record<string, unknown> = rec.raw;
-      if (fs.existsSync(rec.filePath)) {
+    // Windows can transiently lock the desktop record while Claude Desktop rewrites it; a fixed `.tmp`
+    // sibling can also collide with the desktop's own atomic write. Use a unique temp file and retry.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const tmp = `${rec.filePath}.${process.pid}.${Date.now()}.${attempt}.tmp`;
+      try {
+        // Re-read current disk JSON first so concurrent desktop/mobile renames or archives are never clobbered by stale rec.raw!
+        let latestRaw: Record<string, unknown> = rec.raw;
+        if (fs.existsSync(rec.filePath)) {
+          try {
+            latestRaw = JSON.parse(fs.readFileSync(rec.filePath, 'utf8')) as Record<string, unknown>;
+          } catch {}
+        }
+        const nextPatch = { ...patch };
+        if (nextPatch.__incrementCompletedTurns) {
+          delete nextPatch.__incrementCompletedTurns;
+          nextPatch.completedTurns = Number(latestRaw.completedTurns || 0) + 1;
+        }
+        const updated = { ...latestRaw, ...nextPatch };
+        rec.raw = updated;
+        fs.writeFileSync(tmp, JSON.stringify(updated), 'utf8');
+        fs.renameSync(tmp, rec.filePath);
+        // Invalidate the directory-level TTL cache immediately after local metadata writes (rename/markRead/etc).
+        this.desktopRecordsCache = null;
+        return true;
+      } catch {
         try {
-          latestRaw = JSON.parse(fs.readFileSync(rec.filePath, 'utf8')) as Record<string, unknown>;
+          fs.unlinkSync(tmp);
         } catch {}
       }
-      const nextPatch = { ...patch };
-      if (nextPatch.__incrementCompletedTurns) {
-        delete nextPatch.__incrementCompletedTurns;
-        nextPatch.completedTurns = Number(latestRaw.completedTurns || 0) + 1;
-      }
-      const updated = { ...latestRaw, ...nextPatch };
-      rec.raw = updated;
-      const tmp = `${rec.filePath}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(updated), 'utf8');
-      fs.renameSync(tmp, rec.filePath);
-      // Invalidate the directory-level TTL cache immediately after local metadata writes (rename/markRead/etc).
-      this.desktopRecordsCache = null;
-      return true;
-    } catch {
-      return false;
     }
+    bridgeLog('claude', `metadata-write-failed session=${rec.sessionId}`);
+    return false;
   }
 
   private applyClaudeAutoTitle(rec: ClaudeDesktopRecord, genTitle: string): boolean {

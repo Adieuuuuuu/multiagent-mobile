@@ -40,6 +40,8 @@
 
 ## 5. 安全与隐私
 
+- **多电脑切换（Devices）**：`DevicesSheet` 的 `Connect a Computer...` 只接受同一主域名下的 HTTPS 子域（`web/src/devices.ts` 的 `isSameSiteDeviceUrl`），口令只用于跨源登录换取目标实例 Cookie、不写入 localStorage；Worker 端跨源放行必须走精确 `DEVICE_ALLOWED_ORIGINS` 白名单（CORS 预检 + CSRF + `/api/ws` + `Vary: Origin`），严禁通配符 `*` 或任意 Origin。公开仓库不得写入真实实例域名/白名单值。
+
 - 手机端与云端：口令登录换 `HttpOnly; Secure; SameSite=Lax` 会话 Cookie（365 天）；Durable Object 持久化登录限流（单 IP + 全局）；任意受保护接口 401 或 WS 会话失效立即自动登出回到登录页；非 bridge 的写请求强制同源 Origin 校验；`_headers` 带 HSTS；`/__media_cache/*` 对外 404 且缓存键带密钥派生命名空间；`npm run set-passcode` 轮换 `SESSION_SECRET` 使所有旧登录、旧配对链接与旧 WS 会话失效。
 - 桥与云端：独立高熵 `BRIDGE_TOKEN`，只保存在未追踪的 `.dev.vars`、Worker Secrets 与 `bridge/.env`。
 - 所有发送/新建/文件接口校验归属与参数白名单；不提供任意 shell 执行接口；日志不打印消息正文、完整 token、Cookie、口令或 API Key。

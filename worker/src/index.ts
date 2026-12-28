@@ -19,6 +19,8 @@ export interface Env {
   APP_PASSCODE: string;
   SESSION_SECRET: string;
   BRIDGE_TOKEN: string;
+  /** Optional comma-separated origins allowed to call this Worker cross-origin as a remote Device. */
+  DEVICE_ALLOWED_ORIGINS?: string;
 }
 
 const VALID_AGENTS = new Set(['antigravity', 'claude', 'codex']);
@@ -192,6 +194,62 @@ async function proxyDoJson(res: Response): Promise<Response> {
   return jsonNoStore({ error: text || `Upstream error (${res.status})` }, res.status >= 400 ? res.status : 502);
 }
 
+function normalizeAllowedOrigin(raw: string): string {
+  try {
+    const url = new URL(String(raw || '').trim());
+    const localHttp = url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
+    if (url.protocol !== 'https:' && !localHttp) return '';
+    return url.origin;
+  } catch {
+    return '';
+  }
+}
+
+function getDeviceAllowedOrigins(env: Env): string[] {
+  const raw = env.DEVICE_ALLOWED_ORIGINS;
+  if (!raw) return [];
+  return String(raw)
+    .split(',')
+    .map(normalizeAllowedOrigin)
+    .filter(Boolean);
+}
+
+/** Same-origin requests plus exact origins explicitly listed in DEVICE_ALLOWED_ORIGINS. */
+function isAllowedBrowserOrigin(origin: string | null, url: URL, env: Env): boolean {
+  if (!origin) return false;
+  if (origin === url.origin) return true;
+  return getDeviceAllowedOrigins(env).includes(origin);
+}
+
+/** Origin to echo in Access-Control-* headers (cross-origin allowlisted origins only). */
+function getCorsOrigin(request: Request, env: Env): string | null {
+  const origin = request.headers.get('Origin');
+  if (!origin) return null;
+  const url = new URL(request.url);
+  if (origin === url.origin) return null;
+  return getDeviceAllowedOrigins(env).includes(origin) ? origin : null;
+}
+
+function appendVaryOrigin(headers: Headers): void {
+  const vary = headers.get('Vary');
+  if (!vary) {
+    headers.set('Vary', 'Origin');
+    return;
+  }
+  if (!vary.split(',').map((v) => v.trim().toLowerCase()).includes('origin')) {
+    headers.set('Vary', `${vary}, Origin`);
+  }
+}
+
+function withDeviceCors(response: Response, origin: string | null): Response {
+  if (!origin) return response;
+  const headers = new Headers(response.headers);
+  headers.set('Access-Control-Allow-Origin', origin);
+  headers.set('Access-Control-Allow-Credentials', 'true');
+  appendVaryOrigin(headers);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
 async function isAuthenticated(req: Request, env: Env): Promise<boolean> {
   if (!env.APP_PASSCODE) return false;
   const cookie = extractCookie(req.headers.get('Cookie'));
@@ -333,7 +391,7 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
       !pathname.startsWith('/api/bridge/')
     ) {
       const origin = request.headers.get('Origin');
-      if (origin && origin !== url.origin) {
+      if (origin && !isAllowedBrowserOrigin(origin, url, env)) {
         return jsonNoStore({ error: 'Cross-origin request rejected' }, 403);
       }
     }
@@ -423,7 +481,7 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
     // Client WebSocket (CSWSH protection: verify same-origin when Origin header is present)
     if (pathname === '/api/ws') {
       const origin = request.headers.get('Origin');
-      if (origin && origin !== url.origin) {
+      if (origin && !isAllowedBrowserOrigin(origin, url, env)) {
         return jsonNoStore({ error: 'Cross-origin WebSocket rejected' }, 403);
       }
       return hub.fetch(new Request('https://hub/client/ws', request));
@@ -1525,11 +1583,40 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
 
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    const corsOrigin = url.pathname.startsWith('/api/') ? getCorsOrigin(request, env) : null;
+
+    // Cross-origin Device login/API calls from an allowlisted sibling origin need a CORS preflight
+    // (application/json + custom upload headers are non-simple requests). Never use wildcard ACAO.
+    if (url.pathname.startsWith('/api/') && request.method === 'OPTIONS') {
+      if (!corsOrigin) {
+        return new Response(null, { status: 403, headers: { 'Cache-Control': 'no-store' } });
+      }
+      const requestedHeaders = (request.headers.get('Access-Control-Request-Headers') || 'Content-Type')
+        .replace(/[\r\n]/g, '')
+        .slice(0, 600);
+      return new Response(null, {
+        status: 204,
+        headers: {
+          'Access-Control-Allow-Origin': corsOrigin,
+          'Access-Control-Allow-Credentials': 'true',
+          'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+          'Access-Control-Allow-Headers': requestedHeaders,
+          'Access-Control-Max-Age': '86400',
+          Vary: 'Origin',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
     try {
-      return await handleRequest(request, env, ctx);
+      const response = await handleRequest(request, env, ctx);
+      // WebSocket upgrade responses (101) must not be re-wrapped.
+      if (url.pathname === '/api/ws' || !corsOrigin) return response;
+      return withDeviceCors(response, corsOrigin);
     } catch (err) {
       console.error('[worker] unhandled request error:', err instanceof Error ? err.message : String(err));
-      return jsonNoStore({ error: '服务器内部错误' }, 500);
+      return withDeviceCors(jsonNoStore({ error: '服务器内部错误' }, 500), corsOrigin);
     }
   },
 };

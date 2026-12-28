@@ -17,6 +17,7 @@ import type {
   SideQuestionResult,
   StepDetailResult,
 } from '@shared/protocol';
+import { apiUrlFor, resolveDeviceMediaUrls } from './devices';
 
 /**
  * Pure non-media MIME wildcards so Chromium Android SelectFileDialog NEVER maps any extension
@@ -77,8 +78,8 @@ async function reqJson<T>(url: string, init?: RequestInit, timeoutMs = 35000): P
   try {
     let res: Response;
     try {
-      res = await fetch(url, {
-        credentials: 'same-origin',
+      res = await fetch(apiUrlFor(url), {
+        credentials: 'include',
         signal: controller.signal,
         ...init,
         headers: {
@@ -110,7 +111,7 @@ async function reqJson<T>(url: string, init?: RequestInit, timeoutMs = 35000): P
       err.status = res.status;
       throw err;
     }
-    return data as T;
+    return resolveDeviceMediaUrls(data as T);
   } finally {
     clearTimeout(timer);
     if (isWrite) activeWriteRequests = Math.max(0, activeWriteRequests - 1);
@@ -328,7 +329,7 @@ export const api = {
     const qs = new URLSearchParams({ path: filePath });
     if (projectPath) qs.set('projectPath', projectPath);
     if (inline) qs.set('inline', '1');
-    return `/api/files/download?${qs.toString()}`;
+    return apiUrlFor(`/api/files/download?${qs.toString()}`);
   },
   uploadStart: async (params: { name: string; mimeType: string; totalSize: number }) => {
     const res = await reqJson<{
@@ -361,7 +362,7 @@ export const api = {
     return new Promise<{ partNumber: number; etag: string }>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       let lastReportAt = 0;
-      xhr.open('POST', '/api/uploads/r2/part', true);
+      xhr.open('POST', apiUrlFor('/api/uploads/r2/part'), true);
       xhr.withCredentials = true;
       xhr.timeout = 60000;
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
@@ -451,7 +452,7 @@ export const api = {
     return new Promise<{ receivedBytes: number }>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       let lastReportAt = 0;
-      xhr.open('POST', `/api/uploads/${encodeURIComponent(uploadId)}/chunk`, true);
+      xhr.open('POST', apiUrlFor(`/api/uploads/${encodeURIComponent(uploadId)}/chunk`), true);
       xhr.withCredentials = true;
       xhr.timeout = 35000;
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');

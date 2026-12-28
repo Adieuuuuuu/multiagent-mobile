@@ -62,6 +62,7 @@ import type { NavigationController } from '../hooks/useNavigationStack';
 import { usePresence } from '../hooks/usePresence';
 import { resizeComposerTextarea, useComposerAutoSize } from '../hooks/useComposerAutoSize';
 import { api, DOCUMENT_FILE_ACCEPT } from '../api';
+import { copyTextToClipboard } from '../clipboard';
 import { BottomSheet } from './BottomSheet';
 import {
   ModelLogo,
@@ -73,7 +74,6 @@ import {
   IconArrowUp,
   IconBack,
   IconCamera,
-  IconCheck,
   IconChevron,
   IconCircleCheck,
   IconCircleEmpty,
@@ -218,7 +218,9 @@ function CollapsibleUserText({ text, msgId }: { text: string; msgId: string }) {
         className={`msg-user-text-wrap ${collapsed ? 'is-collapsed' : overflowing && expanded ? 'is-expanded' : ''}`}
         data-testid={`user-text-wrap-${msgId}`}
       >
-        <div className="msg-user-text">{text}</div>
+        <div className="msg-user-text" data-selectable-text="true">
+          {text}
+        </div>
       </div>
       {overflowing && (
         <button
@@ -347,7 +349,6 @@ export function ChatView({
   const [answerSubmitting, setAnswerSubmitting] = useState(false);
   const [answerError, setAnswerError] = useState<string | null>(null);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
-  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   /** Codex desktop-style inline "Worked for" folds currently expanded (keyed by message id). */
   const [expandedWorkIds, setExpandedWorkIds] = useState<Set<string>>(() => new Set());
   /** Messages whose full output/deliverable file card list is expanded beyond the first page. */
@@ -508,6 +509,21 @@ export function ChatView({
       if (smoothPinTimerRef.current) clearTimeout(smoothPinTimerRef.current);
     };
   }, []);
+
+  // Native text-selection copy (OS long-press menu / Ctrl+C) inside message text shows the same
+  // top "已复制内容" capsule as the copy icon; selection handles themselves stay fully native.
+  useEffect(() => {
+    const onDocumentCopy = () => {
+      const sel = window.getSelection();
+      if (!sel || !sel.toString().trim()) return;
+      const anchor = sel.anchorNode;
+      const el = anchor && anchor.nodeType === 1 ? (anchor as Element) : anchor?.parentElement;
+      if (!el || typeof el.closest !== 'function' || !el.closest('.chat-scroll [data-selectable-text]')) return;
+      onNotify('已复制内容');
+    };
+    document.addEventListener('copy', onDocumentCopy);
+    return () => document.removeEventListener('copy', onDocumentCopy);
+  }, [onNotify]);
 
   // Animate task drawer open AND retract cleanly back down into the collapsed 42px step bar!
   useEffect(() => {
@@ -2093,11 +2109,10 @@ export function ChatView({
     [removeQueued, setDraft, setImages, setPendingFiles, onNotify]
   );
 
-  const handleCopyText = (msg: ChatMessage) => {
-    navigator.clipboard?.writeText(msg.content).catch(() => {});
-    setCopiedMsgId(msg.id);
-    onNotify('已复制内容');
-    setTimeout(() => setCopiedMsgId(null), 1500);
+  const handleCopyText = async (msg: ChatMessage) => {
+    const ok = await copyTextToClipboard(msg.content);
+    if (!mountedRef.current) return;
+    onNotify(ok ? '已复制内容' : '复制失败，请长按消息文字手动选择复制');
   };
 
   const submitPendingQuestion = async (payload: QuestionSubmitPayload) => {
@@ -2750,10 +2765,11 @@ export function ChatView({
                       <button
                         type="button"
                         className="msg-action-btn"
+                        data-testid={`copy-user-msg-${msg.id}`}
                         aria-label="复制我的消息"
-                        onClick={() => handleCopyText({ ...msg, content: userDisplayContent })}
+                        onClick={() => void handleCopyText({ ...msg, content: userDisplayContent })}
                       >
-                        {copiedMsgId === msg.id ? <IconCheck size={14} /> : <IconCopy size={14} />}
+                        <IconCopy size={14} />
                       </button>
                     )}
                     {userDisplayContent && !isPendingCreate && !msg.id.startsWith('opt-') && !msg.steer && !msg.editDisabledReason && editAllowedNow && !/^(cc-answer-|agy-answer-)/.test(msg.id) && (
@@ -2926,6 +2942,7 @@ export function ChatView({
                                 text={seg.text}
                                 onOpenLink={handleOpenLink}
                                 onOpenFilePath={openFilePathOrCopy}
+                                selectable
                               />
                             ) : null}
                             {strip.text ? (
@@ -2979,6 +2996,7 @@ export function ChatView({
                           text={msg.content}
                           onOpenLink={handleOpenLink}
                           onOpenFilePath={openFilePathOrCopy}
+                          selectable
                         />
                       ) : null}
                     </>
@@ -2987,6 +3005,7 @@ export function ChatView({
                       text={msg.content}
                       onOpenLink={handleOpenLink}
                       onOpenFilePath={openFilePathOrCopy}
+                      selectable
                     />
                   ) : null}
 
@@ -3131,10 +3150,11 @@ export function ChatView({
                         <button
                           type="button"
                           className="msg-action-btn"
+                          data-testid={`copy-assistant-msg-${msg.id}`}
                           aria-label="复制"
-                          onClick={() => handleCopyText({ ...msg, content: copyText })}
+                          onClick={() => void handleCopyText({ ...msg, content: copyText })}
                         >
-                          {copiedMsgId === msg.id ? <IconCheck size={15} /> : <IconCopy size={15} />}
+                          <IconCopy size={15} />
                         </button>
                       )}
                       {isTurnFinal && <span>{formatExactTime(msg.timestamp)}</span>}
