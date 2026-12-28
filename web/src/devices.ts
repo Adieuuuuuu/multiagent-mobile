@@ -40,6 +40,13 @@ function getBrowserStorage(): DeviceStorage | null {
   return null;
 }
 
+function getSessionStorage(): DeviceStorage | null {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) return window.sessionStorage;
+  } catch {}
+  return null;
+}
+
 export function getCurrentOrigin(): string {
   if (typeof window === 'undefined' || !window.location) return '';
   return window.location.origin;
@@ -209,6 +216,21 @@ export function updateLocalDeviceLabel(
   saveDeviceRegistry(registry, storage);
 }
 
+export function updateSavedDeviceLabel(
+  id: string,
+  label: string,
+  storage: DeviceStorage | null = getBrowserStorage(),
+  currentOrigin = getCurrentOrigin()
+): void {
+  const clean = String(label || '').trim().slice(0, 80);
+  if (!id || !clean || id === LOCAL_DEVICE_ID) return;
+  const registry = loadDeviceRegistry(storage, currentOrigin);
+  const device = registry.devices.find((d) => d.id === id);
+  if (!device || device.label === clean) return;
+  device.label = clean;
+  saveDeviceRegistry(registry, storage);
+}
+
 export function addOrUpdateSavedDevice(
   input: { url: string; label?: string },
   storage: DeviceStorage | null = getBrowserStorage(),
@@ -291,47 +313,140 @@ export interface ConnectedDeviceInfo {
   label: string;
 }
 
+export const SWITCHING_MARKER_KEY = 'agm_switching_v1';
+const SWITCHING_MARKER_TTL_MS = 30000;
+
+/** Persist the "Switching to X" label across the in-app navigation to "/" so the boot splash can explain it. */
+export function markSwitchingTo(
+  label: string,
+  storage: DeviceStorage | null = getSessionStorage(),
+  now = Date.now()
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(
+      SWITCHING_MARKER_KEY,
+      JSON.stringify({ label: String(label || '').trim().slice(0, 80), at: now })
+    );
+  } catch {}
+}
+
+export function readSwitchingMarker(
+  storage: DeviceStorage | null = getSessionStorage(),
+  now = Date.now()
+): string | null {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(SWITCHING_MARKER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { label?: unknown; at?: unknown };
+    const label = typeof parsed?.label === 'string' ? parsed.label.trim() : '';
+    const at = Number(parsed?.at);
+    if (!label || !Number.isFinite(at) || now - at < 0 || now - at > SWITCHING_MARKER_TTL_MS) {
+      storage.removeItem(SWITCHING_MARKER_KEY);
+      return null;
+    }
+    return label;
+  } catch {
+    return null;
+  }
+}
+
+export function clearSwitchingMarker(storage: DeviceStorage | null = getSessionStorage()): void {
+  if (!storage) return;
+  try {
+    storage.removeItem(SWITCHING_MARKER_KEY);
+  } catch {}
+}
+
+/**
+ * Warm DNS/TLS/HTTP connection to a valid same-site target while the user is typing the passcode.
+ * Uses no-cors so a non-allowlisted origin never spams the console; failures are intentionally ignored.
+ */
+export function warmDeviceConnection(rawUrl: string, currentOrigin = getCurrentOrigin()): void {
+  const url = normalizeDeviceUrl(rawUrl);
+  if (!url || url === currentOrigin || !isSameSiteDeviceUrl(url, currentOrigin)) return;
+  if (typeof fetch !== 'function') return;
+  try {
+    void fetch(`${url}/api/health`, {
+      method: 'GET',
+      mode: 'no-cors',
+      credentials: 'omit',
+      cache: 'no-store',
+    }).catch(() => {});
+  } catch {}
+}
+
+export interface ConnectDeviceOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  currentOrigin?: string;
+}
+
+function abortError(): Error {
+  const err = new Error('Aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
 /**
  * Log in to another MultiAgent instance from the current origin (cross-origin fetch with credentials).
  * The target Worker stores its host-only session cookie; the passcode is never persisted locally.
+ * Only one network request is made (login). The display name is learned from the target's snapshot
+ * after the app switches, avoiding a slow pre-switch /api/state round-trip.
  */
-export async function connectToDevice(rawUrl: string, passcode: string): Promise<ConnectedDeviceInfo> {
+export async function connectToDevice(
+  rawUrl: string,
+  passcode: string,
+  opts: ConnectDeviceOptions = {}
+): Promise<ConnectedDeviceInfo> {
   const url = normalizeDeviceUrl(rawUrl);
-  if (!url) throw new Error('请输入有效的 HTTPS 网址');
-  const currentOrigin = getCurrentOrigin();
-  if (url === currentOrigin) throw new Error('这是当前电脑，无需重复添加');
+  if (!url) throw new Error('Enter a valid HTTPS address.');
+  const currentOrigin = opts.currentOrigin ?? getCurrentOrigin();
+  if (url === currentOrigin) throw new Error('This is the current computer.');
   if (!isSameSiteDeviceUrl(url, currentOrigin)) {
-    throw new Error('目前仅支持同一主域名下的 MultiAgent 实例之间切换（跨站 Cookie 受限）');
+    throw new Error('Only MultiAgent instances on the same domain can be added.');
   }
   const cleanPasscode = String(passcode || '').trim();
-  if (!cleanPasscode) throw new Error('请输入该电脑的登录口令');
+  if (!cleanPasscode) throw new Error('Enter the passcode for this computer.');
+
+  const fetchImpl = opts.fetchImpl || fetch;
+  const timeoutMs = opts.timeoutMs ?? 15000;
+  if (opts.signal?.aborted) throw abortError();
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  opts.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
   let res: Response;
+  let data: { ok?: boolean; error?: string };
   try {
-    res = await fetch(`${url}/api/auth/login`, {
+    res = await fetchImpl(`${url}/api/auth/login`, {
       method: 'POST',
       credentials: 'include',
+      signal: controller.signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ passcode: cleanPasscode }),
     });
+    data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
   } catch {
-    throw new Error('连接失败：请检查网址是否正确，以及目标实例是否已允许当前网址跨设备访问');
-  }
-  const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-  if (!res.ok || !data.ok) {
-    if (res.status === 403) {
-      throw new Error('目标电脑拒绝了当前网址的访问（需把当前网址加入它的 DEVICE_ALLOWED_ORIGINS）');
-    }
-    throw new Error(data.error || `登录失败 (${res.status})`);
+    if (opts.signal?.aborted) throw abortError();
+    if (timedOut) throw new Error('Connection timed out. Check your network and try again.');
+    throw new Error('Could not reach this computer. Check the address, network, and cross-device access settings.');
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener('abort', onExternalAbort);
   }
 
-  let label = new URL(url).hostname;
-  try {
-    const stateRes = await fetch(`${url}/api/state`, { credentials: 'include' });
-    if (stateRes.ok) {
-      const state = (await stateRes.json()) as { snapshot?: { hostName?: string } | null };
-      if (state.snapshot?.hostName) label = state.snapshot.hostName;
-    }
-  } catch {}
-  return { url, label };
+  if (!res.ok || !data.ok) {
+    if (res.status === 403) throw new Error('This computer refused the connection from this address.');
+    throw new Error(data.error || `Sign-in failed (${res.status}).`);
+  }
+  return { url, label: new URL(url).hostname };
 }

@@ -73,7 +73,7 @@ curl.exe -s -o NUL -w "%{http_code}" https://<host>/manifest.webmanifest
 # 期望：200
 
 curl.exe -s https://<host>/sw.js | Select-String "CACHE_NAME"
-# 期望含 multiagent-mobile-v68（或你构建时更新后的版本）
+# 期望含 multiagent-mobile-v69（或你构建时更新后的版本）
 ```
 
 如果使用自定义域名，额外确认 HTTPS 证书已生效、`https://<自定义域名>/api/health` 可达；中国大陆网络建议用手机真实网络（不挂代理）测试一次，实际可达性因地区和运营商而异。

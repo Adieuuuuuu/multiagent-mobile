@@ -44,14 +44,14 @@ Cloudflare Worker + Durable Object（RelayHub，WebSocket Hibernation API）
 ### 2.1 多电脑切换（Devices）
 
 - 同一 PWA 壳子（当前域名）可以在浏览器内保存多台 MultiAgent 电脑：`web/src/devices.ts` 在 localStorage 保存设备列表（URL、显示名）与当前激活设备（`agm_devices_v1`），**不保存口令**。
-- 激活远程设备后，`web/src/api.ts` 的 REST / XHR 分片上传、`App.tsx` 的 WebSocket、媒体 `<img>`（重写 `/api/media/...` 相对地址）都改为指向该设备 Origin；切换会整页重载并沿用当前 PWA 壳子。登录通过跨源 `fetch(..., { credentials: 'include' })` 获取目标实例的 host-only Cookie；仅支持同一主域名下的 HTTPS 子域（`SameSite=Lax` 约束），跨站域名在 UI 层直接拒绝。
+- 激活远程设备后，`web/src/api.ts` 的 REST / XHR 分片上传、`App.tsx` 的 WebSocket、媒体 `<img>`（重写 `/api/media/...` 相对地址）都改为指向该设备 Origin；切换清空 overlay history state 后整页重载到 `/` 并沿用当前 PWA 壳子，启动时显示 `Switching to <name>` 过渡态直到目标快照到达。`Connect a Computer` 只发一次登录请求（15s 超时 + 可取消 + 4 点矩阵转圈），不再额外预取 `/api/state`；目标显示名在切换后的首份快照中回填。设备列表仅在 `Edit` 模式下出现 `Remove`，点击后弹出与原生删除会话一致的二次确认对话框，绝无行内 `×` 直接删除。登录通过跨源 `fetch(..., { credentials: 'include' })` 获取目标实例的 host-only Cookie；仅支持同一主域名下的 HTTPS 子域（`SameSite=Lax` 约束），跨站域名在 UI 层直接拒绝。
 - 目标 Worker 必须在 `DEVICE_ALLOWED_ORIGINS` 中列出调用方 Origin；未配置时跨源预检直接 403（fail closed）。每个实例的 `BRIDGE_TOKEN`、`SESSION_SECRET`、桌面桥与 Durable Object 仍完全独立。
 - `web/public/_headers` 的 CSP 为 `img-src`/`media-src` 放行 `https:`（`connect-src` 已允许 `https:`/`wss:`），以便远程设备的图片/视频缩略图与全图正常加载；其余脚本/样式/字体仍限同源。
 
 ## 3. PWA 规范
 
 - `web/public/manifest.webmanifest`：显式 `id`、`start_url`、`scope`、`display: standalone`，拆分为 `any` 与 `maskable` 两套 `192x192` / `512x512` PNG 图标，另有 `apple-touch-icon.png` 与 PNG favicon。
-- `web/public/sw.js`（当前缓存版本 `multiagent-mobile-v68`）：`DOMContentLoaded` 立即注册；**永不缓存 `/api/*`**；导航请求网络优先（失败回退缓存壳）；静态资源 stale-while-revalidate；构建时由 `vite.config.ts` 注入 hashed JS/CSS 预缓存；`activate` 清理旧缓存；`push` 事件吞掉遗留推送并退订；新 SW 接管触发的 reload 仅在页面不可见且无写请求时执行。
+- `web/public/sw.js`（当前缓存版本 `multiagent-mobile-v69`）：`DOMContentLoaded` 立即注册；**永不缓存 `/api/*`**；导航请求网络优先（失败回退缓存壳）；静态资源 stale-while-revalidate；构建时由 `vite.config.ts` 注入 hashed JS/CSS 预缓存；`activate` 清理旧缓存；`push` 事件吞掉遗留推送并退订；新 SW 接管触发的 reload 仅在页面不可见且无写请求时执行。
 - 前端零外部 CDN 与境外字体依赖，全部系统字体栈与本地内联 SVG / PNG。
 
 ## 4. 文件与媒体通道

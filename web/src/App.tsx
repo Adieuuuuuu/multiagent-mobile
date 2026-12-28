@@ -11,7 +11,7 @@ import type {
 import { normalizeUploadedMediaDisplayText } from '@shared/format';
 import { applySnapshotPatch } from '@shared/snapshot-diff';
 import { api, setUnauthorizedHandler, type StateResponse } from './api';
-import { getWebSocketUrlFor, resolveDeviceMediaUrls } from './devices';
+import { clearSwitchingMarker, getWebSocketUrlFor, readSwitchingMarker, resolveDeviceMediaUrls } from './devices';
 import { AgentLogo } from './components/BrandIcons';
 import { ChatView, type PendingCreateState } from './components/ChatView';
 import { DevicesSheet, type ConnectionState } from './components/DevicesSheet';
@@ -152,6 +152,7 @@ export function App() {
   const wideLayoutRef = useRef(wideLayout);
   wideLayoutRef.current = wideLayout;
   const [initialAuthHint] = useState(() => readAuthHint());
+  const [switchingTo, setSwitchingTo] = useState<string | null>(() => readSwitchingMarker());
   const [authChecked, setAuthChecked] = useState(!initialAuthHint);
   const [authenticated, setAuthenticated] = useState(initialAuthHint);
   const [loginBusy, setLoginBusy] = useState(false);
@@ -2609,12 +2610,39 @@ export function App() {
     [deleteSessionById]
   );
 
-  if (!authChecked) {
-    return (
-      <div className="boot-splash" aria-label="加载中">
+  // Clear the "Switching to X" boot marker once the target device's auth/snapshot is ready (or fails).
+  useEffect(() => {
+    if (!switchingTo) return;
+    if (authChecked && (!authenticated || snapshot)) {
+      clearSwitchingMarker();
+      setSwitchingTo(null);
+    }
+  }, [switchingTo, authChecked, authenticated, snapshot]);
+
+  useEffect(() => {
+    if (!switchingTo) return;
+    const timer = window.setTimeout(() => {
+      clearSwitchingMarker();
+      setSwitchingTo(null);
+    }, 12000);
+    return () => window.clearTimeout(timer);
+  }, [switchingTo]);
+
+  const bootSplash = (
+    <div className="boot-splash" aria-label={switchingTo ? `Switching to ${switchingTo}` : '加载中'}>
+      {switchingTo ? (
+        <div className="boot-splash-stack" data-testid="device-switch-splash">
+          <span className="boot-splash-ring" />
+          <span className="boot-splash-label">Switching to {switchingTo}</span>
+        </div>
+      ) : (
         <span className="boot-splash-ring" />
-      </div>
-    );
+      )}
+    </div>
+  );
+
+  if (!authChecked) {
+    return bootSplash;
   }
 
   if (!authenticated) {
@@ -2637,6 +2665,11 @@ export function App() {
         }}
       />
     );
+  }
+
+  // Keep the transition splash visible while the newly selected device's first state snapshot loads.
+  if (switchingTo && !snapshot) {
+    return bootSplash;
   }
 
   // Gate stacked global sheets strictly by topOverlay so nested sheets unwind step-by-step and Escape never double-pops!
