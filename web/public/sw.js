@@ -1,4 +1,4 @@
-const CACHE_NAME = 'multiagent-mobile-v69';
+const CACHE_NAME = 'multiagent-mobile-v70';
 // Filled at build time by vite.config.ts with the current hashed JS/CSS bundles, so the app shell
 // (HTML + its JS/CSS) is fully available offline right after the very first load.
 const PRECACHE_ASSETS = [];

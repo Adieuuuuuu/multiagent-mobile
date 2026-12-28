@@ -6,7 +6,6 @@ import {
   DotsMatrixSpinner,
   IconBack,
   IconCheck,
-  IconChevron,
   IconClose,
   IconMonitor,
   IconPlus,
@@ -29,15 +28,18 @@ import {
 
 export type ConnectionState = 'connecting' | 'connected' | 'offline';
 
+export type DevicesPage = 'devices' | 'connect';
+
 interface DevicesSheetProps {
   open: boolean;
+  page: DevicesPage;
   snapshot: HostSnapshot | null;
   connectionState: ConnectionState;
+  onOpenConnect: () => void;
+  onBackToDevices: () => void;
   onReconnect: () => void;
   onClose: () => void;
 }
-
-type DevicesPage = 'devices' | 'connect';
 
 interface ComputerRow {
   id: string;
@@ -50,14 +52,16 @@ interface ComputerRow {
 
 export function DevicesSheet({
   open,
+  page,
   snapshot,
   connectionState,
+  onOpenConnect,
+  onBackToDevices,
   onReconnect,
   onClose,
 }: DevicesSheetProps) {
   const agents: AgentId[] = ['antigravity', 'claude', 'codex'];
   const [registry, setRegistry] = useState<DeviceRegistry>(() => loadDeviceRegistry());
-  const [page, setPage] = useState<DevicesPage>('devices');
   const [editing, setEditing] = useState(false);
   const [pendingRemove, setPendingRemove] = useState<SavedDevice | null>(null);
   const [deviceUrl, setDeviceUrl] = useState('');
@@ -74,7 +78,6 @@ export function DevicesSheet({
       return;
     }
     setRegistry(loadDeviceRegistry());
-    setPage('devices');
     setEditing(false);
     setPendingRemove(null);
     setDeviceUrl('');
@@ -85,6 +88,20 @@ export function DevicesSheet({
   }, [open]);
 
   useEffect(() => () => abortRef.current?.abort(), []);
+
+  // Treat page changes as a real navigation level: abort any in-flight login on leave and reset transient form state.
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setBusy(false);
+    setError(null);
+    setPasscode('');
+    if (page === 'connect') {
+      setDeviceUrl('');
+      setEditing(false);
+      warmedUrlRef.current = '';
+    }
+  }, [page]);
 
   const activeRemote = registry.activeId === LOCAL_DEVICE_ID
     ? null
@@ -154,21 +171,14 @@ export function DevicesSheet({
   };
 
   const openConnectPage = () => {
-    setError(null);
-    setDeviceUrl('');
-    setPasscode('');
-    warmedUrlRef.current = '';
     setEditing(false);
-    setPage('connect');
+    onOpenConnect();
   };
 
   const leaveConnectPage = () => {
     abortRef.current?.abort();
     abortRef.current = null;
-    setBusy(false);
-    setError(null);
-    setPasscode('');
-    setPage('devices');
+    onBackToDevices();
   };
 
   const handleConnect = async (e: FormEvent) => {
@@ -389,7 +399,7 @@ export function DevicesSheet({
                     return (
                       <div
                         key={item.id}
-                        className={`device-computer-row ${item.active ? 'is-active' : ''}`}
+                        className={`device-computer-row ${item.active ? 'is-active' : ''} ${editing ? 'is-editing' : ''}`}
                         data-testid={`device-row-${item.id}`}
                       >
                         <button
@@ -406,29 +416,22 @@ export function DevicesSheet({
                             <span className="device-computer-name">{item.label}</span>
                             <span className="device-computer-url">{item.sub}</span>
                           </span>
-                        </button>
-                        <span className="device-computer-trailing">
-                          {editing ? (
-                            canRemove ? (
-                              <button
-                                type="button"
-                                className="device-remove-btn"
-                                data-testid={`device-remove-${item.id}`}
-                                onClick={() => setPendingRemove(item.saved)}
-                              >
-                                Remove
-                              </button>
-                            ) : null
-                          ) : item.active ? (
+                          {item.active && (
                             <span className="device-check-blue">
                               <IconCheck size={18} />
                             </span>
-                          ) : (
-                            <span className="device-computer-chevron">
-                              <IconChevron dir="right" size={15} />
-                            </span>
                           )}
-                        </span>
+                        </button>
+                        {editing && canRemove && (
+                          <button
+                            type="button"
+                            className="device-remove-btn"
+                            data-testid={`device-remove-${item.id}`}
+                            onClick={() => setPendingRemove(item.saved)}
+                          >
+                            Remove
+                          </button>
+                        )}
                       </div>
                     );
                   })}

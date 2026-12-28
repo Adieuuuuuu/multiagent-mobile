@@ -2673,7 +2673,8 @@ export function App() {
   }
 
   // Gate stacked global sheets strictly by topOverlay so nested sheets unwind step-by-step and Escape never double-pops!
-  const devicesOpen = nav.topOverlay === 'devices';
+  const devicesOpen = nav.topOverlay === 'devices' || nav.topOverlay === 'devices-connect';
+  const devicesPage: 'devices' | 'connect' = nav.topOverlay === 'devices-connect' ? 'connect' : 'devices';
   const settingsOpen = nav.topOverlay === 'settings';
   const homeUsageOpen = nav.view.kind === 'home' && nav.topOverlay === 'usage';
 
@@ -3625,13 +3626,19 @@ export function App() {
       {/* Global History-Stack-Backed Sheets */}
       <DevicesSheet
         open={devicesOpen}
+        page={devicesPage}
         snapshot={snapshot}
         connectionState={connectionState}
+        onOpenConnect={() => nav.pushOverlay('devices-connect')}
+        onBackToDevices={() => nav.popOverlay()}
         onReconnect={() => {
           reconnectNowRef.current?.();
           void handleRefresh();
         }}
-        onClose={() => nav.popOverlay()}
+        onClose={() => {
+          if (nav.topOverlay === 'devices-connect') nav.popOverlays(2);
+          else nav.popOverlay();
+        }}
       />
 
       <UsageSheet
