@@ -15,6 +15,7 @@ import {
   formatCompactRelativeTime,
   groupSessionsByDate,
   groupSessionsByStatus,
+  isSessionRunning,
   type SessionStatusGroupKey,
 } from '@shared/format';
 import type { AgentId, HostSnapshot, ProjectOption, SessionSummary } from '@shared/protocol';
@@ -560,7 +561,7 @@ export function HomeView({
   const renderSessionRow = (s: SessionSummary, hideProjectSub = false) => {
     const hasDraft = draftIds.has(s.id);
     const showSub = hasDraft || (!hideProjectSub && Boolean(s.projectName));
-    const isRowRunning = s.status === 'running' || s.status === 'cancelling' || Boolean(s.hasRunningSubagents);
+    const isRowRunning = isSessionRunning(s);
     const isRowWaiting = s.status === 'waiting';
     const isUnreadCompleted = !isRowRunning && !isRowWaiting && unreadIds.has(s.id);
     const isActive = Boolean(sidebar && activeSessionId && activeSessionId === s.id);
@@ -910,9 +911,7 @@ export function HomeView({
               ) : groupMode === 'status' ? (
                 statusGroups.map((g) => {
                   const collapsed = Boolean(collapsedStatus[g.key]);
-                  const hasRunning = g.sessions.some(
-                    (s) => s.status === 'running' || s.status === 'cancelling' || Boolean(s.hasRunningSubagents)
-                  );
+                  const hasRunning = g.sessions.some(isSessionRunning);
                   const hasUnread = g.sessions.some((s) => unreadIds.has(s.id) && canShowSessionUnreadDot(s));
                   return (
                     <section key={g.key} aria-label={g.label}>
@@ -945,9 +944,7 @@ export function HomeView({
                 dateGroups.map((g) => {
                   const isSearching = Boolean(query.trim());
                   const collapsed = !isSearching && Boolean(collapsedDates[g.key]);
-                  const hasRunning = g.sessions.some(
-                    (s) => s.status === 'running' || s.status === 'cancelling' || Boolean(s.hasRunningSubagents)
-                  );
+                  const hasRunning = g.sessions.some(isSessionRunning);
                   const hasUnread = !hasRunning && g.sessions.some((s) => unreadIds.has(s.id));
                   return (
                     <section key={g.key} aria-label={g.label}>

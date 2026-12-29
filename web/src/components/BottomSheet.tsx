@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode, type TouchEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode, type TouchEvent } from 'react';
 
 interface BottomSheetProps {
   open: boolean;
@@ -18,8 +18,29 @@ interface BottomSheetProps {
 }
 
 const EXIT_DURATION_MS = 200;
+const SNAP_BACK_MS = 220;
 const DISMISS_DISTANCE_PX = 84;
 const DISMISS_VELOCITY_PX_MS = 0.55;
+const EASE_STANDARD = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const EASE_EXIT = 'cubic-bezier(0.32, 0, 0.67, 0)';
+
+function readPanelTranslateY(el: HTMLElement | null): number {
+  if (!el) return 0;
+  const t = window.getComputedStyle(el).transform;
+  if (!t || t === 'none') return 0;
+  try {
+    return new DOMMatrixReadOnly(t).m42 || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function readDimOpacity(el: HTMLElement | null): number {
+  if (!el) return 1;
+  const v = parseFloat(window.getComputedStyle(el).opacity);
+  if (!Number.isFinite(v)) return 1;
+  return Math.min(1, Math.max(0, v));
+}
 
 export function BottomSheet({
   open,
@@ -41,8 +62,16 @@ export function BottomSheet({
   const [closing, setClosing] = useState(false);
   const [dragY, setDragY] = useState(0);
   const [dragging, setDragging] = useState(false);
+  const [snapping, setSnapping] = useState(false);
+  const [dismissTargetY, setDismissTargetY] = useState<number | null>(null);
+  // Once the user drags, JS drives every transform/dim transition inline so the CSS enter
+  // animations can never replay from translateY(100%) on snap-back or close.
+  const [interacted, setInteracted] = useState(false);
 
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const snapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const dimRef = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const dragStartYRef = useRef<number | null>(null);
   const dragStartXRef = useRef<number>(0);
@@ -51,6 +80,10 @@ export function BottomSheet({
   const dragFromNestedScrollRef = useRef<boolean>(false);
   const dragActiveRef = useRef<boolean>(false);
   const dragYRef = useRef<number>(0);
+  const dragBaseYRef = useRef<number>(0);
+  // Anchor dim opacity + offset at drag latch so grabbing mid-enter/mid-snap-back stays continuous.
+  const dragDimBaseRef = useRef<number>(1);
+  const dragDimBaseYRef = useRef<number>(0);
   const dismissedBySwipeRef = useRef<boolean>(false);
 
   const clearTimer = () => {
@@ -60,18 +93,34 @@ export function BottomSheet({
     }
   };
 
+  const clearSnapTimer = () => {
+    if (snapTimerRef.current) {
+      clearTimeout(snapTimerRef.current);
+      snapTimerRef.current = null;
+    }
+  };
+
   useEffect(() => {
     if (open) {
       clearTimer();
+      clearSnapTimer();
       dismissedBySwipeRef.current = false;
+      dragStartYRef.current = null;
+      dragActiveRef.current = false;
       setMounted(true);
       setClosing(false);
       setDragY(0);
       dragYRef.current = 0;
       setDragging(false);
+      setSnapping(false);
+      setDismissTargetY(null);
+      setInteracted(false);
     } else if (mounted) {
+      dragStartYRef.current = null;
+      dragActiveRef.current = false;
       setClosing(true);
       setDragging(false);
+      setSnapping(false);
       clearTimer();
       closeTimerRef.current = setTimeout(() => {
         setMounted(false);
@@ -79,9 +128,15 @@ export function BottomSheet({
         setDragY(0);
         dragYRef.current = 0;
         dismissedBySwipeRef.current = false;
+        setSnapping(false);
+        setDismissTargetY(null);
+        setInteracted(false);
       }, EXIT_DURATION_MS);
     }
-    return clearTimer;
+    return () => {
+      clearTimer();
+      clearSnapTimer();
+    };
   }, [open]);
 
   useEffect(() => {
@@ -96,9 +151,12 @@ export function BottomSheet({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
-  const requestSwipeClose = useCallback(() => {
+  const requestSwipeClose = useCallback((targetPx: number) => {
     if (dismissedBySwipeRef.current) return;
     dismissedBySwipeRef.current = true;
+    clearSnapTimer();
+    setSnapping(false);
+    setDismissTargetY(targetPx);
     setClosing(true);
     setDragging(false);
     onClose();
@@ -137,6 +195,11 @@ export function BottomSheet({
   };
 
   const moveDrag = (clientX: number, clientY: number, e: TouchEvent) => {
+    if (closing || !open) {
+      dragStartYRef.current = null;
+      dragActiveRef.current = false;
+      return;
+    }
     if (dragStartYRef.current === null) return;
     if (dragFromNestedScrollRef.current) {
       dragStartYRef.current = null;
@@ -162,17 +225,31 @@ export function BottomSheet({
         return;
       }
       dragActiveRef.current = true;
+      // Continue from wherever the panel currently is (e.g. re-grabbing during snap-back)
+      const startOffset = Math.max(0, readPanelTranslateY(panelRef.current));
+      dragBaseYRef.current = Math.max(0, startOffset - dy);
+      dragDimBaseRef.current = readDimOpacity(dimRef.current);
+      dragDimBaseYRef.current = startOffset;
+      clearSnapTimer();
+      setSnapping(false);
+      setInteracted(true);
       setDragging(true);
     }
 
     if (e.cancelable) e.preventDefault();
-    const clamped = Math.max(0, dy);
+    const clamped = Math.max(0, dragBaseYRef.current + dy);
     dragYRef.current = clamped;
     setDragY(clamped);
   };
 
   const endDrag = () => {
     dragFromNestedScrollRef.current = false;
+    if (closing || !open) {
+      dragStartYRef.current = null;
+      dragActiveRef.current = false;
+      setDragging(false);
+      return;
+    }
     if (dragStartYRef.current === null) return;
     const wasActive = dragActiveRef.current;
     const dist = dragYRef.current;
@@ -184,7 +261,48 @@ export function BottomSheet({
 
     if (!wasActive) return;
     if (dist >= DISMISS_DISTANCE_PX || (dist >= 36 && velocity >= DISMISS_VELOCITY_PX_MS)) {
-      requestSwipeClose();
+      const panelHeight = panelRef.current?.offsetHeight ?? 0;
+      // Never move back up past the current drag offset (overshoot past the bottom edge
+      // is already off-screen). Exactly 100% of the panel height puts its top at the viewport bottom.
+      requestSwipeClose(Math.max(dist, panelHeight));
+    } else if (dist > 0) {
+      setSnapping(true);
+      clearSnapTimer();
+      snapTimerRef.current = setTimeout(() => {
+        snapTimerRef.current = null;
+        setSnapping(false);
+        setDragY(0);
+        dragYRef.current = 0;
+      }, SNAP_BACK_MS + 20);
+    } else {
+      dragYRef.current = 0;
+      setDragY(0);
+    }
+  };
+
+  const cancelDrag = () => {
+    dragFromNestedScrollRef.current = false;
+    if (closing || !open) {
+      dragStartYRef.current = null;
+      dragActiveRef.current = false;
+      setDragging(false);
+      return;
+    }
+    if (dragStartYRef.current === null) return;
+    const wasActive = dragActiveRef.current;
+    const dist = dragYRef.current;
+    dragStartYRef.current = null;
+    dragActiveRef.current = false;
+    setDragging(false);
+    if (wasActive && dist > 0) {
+      setSnapping(true);
+      clearSnapTimer();
+      snapTimerRef.current = setTimeout(() => {
+        snapTimerRef.current = null;
+        setSnapping(false);
+        setDragY(0);
+        dragYRef.current = 0;
+      }, SNAP_BACK_MS + 20);
     } else {
       dragYRef.current = 0;
       setDragY(0);
@@ -193,26 +311,47 @@ export function BottomSheet({
 
   if (!mounted) return null;
 
-  const backdropStyle =
-    dragging && dragY > 0
-      ? { opacity: Math.max(0.12, 1 - dragY / 360), transition: 'none' as const }
-      : undefined;
+  const isDragClosing = closing && dismissTargetY !== null;
+  const dimOpacity = Math.max(
+    0.12,
+    Math.min(1, dragDimBaseRef.current - (dragY - dragDimBaseYRef.current) / 360)
+  );
+  // The dim lives on its own layer (.sheet-dim) so fading it never lowers the panel's opacity:
+  // the drawer stays 100% opaque while the backdrop brightens behind it.
+  const dimStyle: CSSProperties | undefined = dragging
+    ? { opacity: dimOpacity, transition: 'none' }
+    : isDragClosing
+      ? { opacity: 0, transition: `opacity ${EXIT_DURATION_MS}ms ${EASE_EXIT}` }
+      : snapping
+        ? { opacity: 1, transition: `opacity ${SNAP_BACK_MS}ms ${EASE_STANDARD}` }
+        : closing && interacted
+          ? { opacity: 0, transition: `opacity ${EXIT_DURATION_MS}ms ${EASE_EXIT}` }
+          : undefined;
 
-  const isDragClosing = closing && dragY > 0;
-  const panelStyle =
-    dragging && dragY > 0
-      ? { transform: `translate3d(0, ${Math.round(dragY)}px, 0)`, transition: 'none' as const }
-      : isDragClosing
+  const panelStyle: CSSProperties | undefined = dragging
+    ? { transform: `translate3d(0, ${Math.round(dragY)}px, 0)`, transition: 'none' }
+    : isDragClosing && dismissTargetY !== null
+      ? {
+          transform: `translate3d(0, ${Math.round(dismissTargetY)}px, 0)`,
+          transition: `transform ${EXIT_DURATION_MS}ms ${EASE_EXIT}`,
+        }
+      : snapping
         ? {
-            transform: 'translate3d(0, 100%, 0)',
-            transition: `transform ${EXIT_DURATION_MS}ms cubic-bezier(0.32, 0, 0.67, 0)`,
+            transform: 'translate3d(0, 0px, 0)',
+            transition: `transform ${SNAP_BACK_MS}ms ${EASE_STANDARD}`,
           }
-        : undefined;
+        : closing && interacted
+          ? {
+              transform: 'translate3d(0, 100%, 0)',
+              transition: `transform ${EXIT_DURATION_MS}ms ${EASE_EXIT}`,
+            }
+          : undefined;
 
+  const suppressCssAnim = (noEnterAnimation && !closing) || interacted;
   const backdropClasses = [
     'sheet-backdrop',
     backdropClassName || '',
-    noEnterAnimation && !closing ? 'no-enter-anim' : '',
+    suppressCssAnim ? 'no-enter-anim' : '',
     closing ? 'is-closing' : 'is-open',
   ]
     .filter(Boolean)
@@ -221,7 +360,7 @@ export function BottomSheet({
   const panelClasses = [
     'sheet-panel',
     fullScreen ? 'sheet-panel-fullscreen' : '',
-    noEnterAnimation && !closing ? 'no-enter-anim' : '',
+    suppressCssAnim ? 'no-enter-anim' : '',
     isDragClosing ? 'is-drag-closing' : closing ? 'is-closing' : 'is-open',
     dragging ? 'is-dragging' : '',
   ]
@@ -231,7 +370,6 @@ export function BottomSheet({
   return (
     <div
       className={backdropClasses}
-      style={backdropStyle}
       role="dialog"
       aria-modal="true"
       aria-label={title || 'Sheet'}
@@ -240,7 +378,8 @@ export function BottomSheet({
         if (e.target === e.currentTarget && !closing) onClose();
       }}
     >
-      <div className={panelClasses} style={panelStyle}>
+      <div ref={dimRef} className="sheet-dim" aria-hidden="true" style={dimStyle} />
+      <div ref={panelRef} className={panelClasses} style={panelStyle}>
         <div
           className="sheet-drag-zone"
           onTouchStart={(e) => {
@@ -250,7 +389,7 @@ export function BottomSheet({
             if (e.touches.length === 1) moveDrag(e.touches[0].clientX, e.touches[0].clientY, e);
           }}
           onTouchEnd={endDrag}
-          onTouchCancel={endDrag}
+          onTouchCancel={cancelDrag}
         >
           <div className="sheet-handle" onClick={onClose} />
           {(title || headerLeft || headerRight || showDoneButton) && (
@@ -285,7 +424,7 @@ export function BottomSheet({
             if (e.touches.length === 1) moveDrag(e.touches[0].clientX, e.touches[0].clientY, e);
           }}
           onTouchEnd={endDrag}
-          onTouchCancel={endDrag}
+          onTouchCancel={cancelDrag}
         >
           {children}
         </div>

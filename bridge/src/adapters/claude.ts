@@ -520,6 +520,27 @@ export function isClaudeAutoResumePending(marker: Pick<ClaudeRunMarker, 'complet
 }
 
 /**
+ * Claude can continue generating after a deferred result (a background task finished and woke the model
+ * in the same process, matching Claude Desktop returning to Running). Clear the deferred state as soon
+ * as new model output arrives so the main turn is reported running again.
+ */
+export function markClaudeRunActive(run: {
+  turnCompleted: boolean;
+  resultDeferred: boolean;
+  resultDeferredAt?: number;
+  asyncDoneAt?: number;
+}): boolean {
+  const resumed = Boolean(run.resultDeferred);
+  run.turnCompleted = false;
+  if (resumed) {
+    run.resultDeferred = false;
+    run.resultDeferredAt = undefined;
+    run.asyncDoneAt = undefined;
+  }
+  return resumed;
+}
+
+/**
  * The deferred-result safety valve must only fire after the process has been genuinely quiet for the
  * full idle window. An old deferred timestamp from an earlier turn must never kill a session that is
  * still actively producing stdout/tool output (this muted a long active session at the 30-minute mark).
@@ -1076,6 +1097,22 @@ function detectClaudeLimitAlert(text: string | undefined): LimitAlert | null {
   };
 }
 
+const ALLOWED_CLAUDE_UPLOAD_IMG_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif']);
+
+function isTrustedClaudeUploadedImagePath(rawPath: string): boolean {
+  const ext = path.extname(rawPath).toLowerCase();
+  if (!ALLOWED_CLAUDE_UPLOAD_IMG_EXTS.has(ext)) return false;
+  if (isAllowedUploadPath(rawPath)) return true;
+  let candidate = path.resolve(rawPath);
+  try {
+    if (fs.existsSync(candidate)) candidate = fs.realpathSync(candidate);
+  } catch {
+    return false;
+  }
+  const tmpUploadsRoot = `${path.resolve(os.tmpdir(), 'multiagent-uploads').toLowerCase()}${path.sep}`;
+  return candidate.toLowerCase().startsWith(tmpUploadsRoot);
+}
+
 function extractUploadedPathsFromClaudeText(text: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
@@ -1083,7 +1120,7 @@ function extractUploadedPathsFromClaudeText(text: string): string[] {
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
     const p = m[1].trim();
-    if (p && !seen.has(p.toLowerCase())) {
+    if (p && !seen.has(p.toLowerCase()) && isTrustedClaudeUploadedImagePath(p)) {
       seen.add(p.toLowerCase());
       out.push(p);
     }
@@ -4056,6 +4093,62 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
     }
   }
 
+  /**
+   * Live stream-json can miss a `<task-notification>` (the CLI still writes it to the transcript after the
+   * main result). Settle the live run's still-running async entries from the authoritative transcript so
+   * deferred-result runs can finish and details never show already-ended background work as Running.
+   * Terminal transcript states only: a live entry the transcript has not flushed yet stays as-is.
+   */
+  private reconcileClaudeRunAsyncFromTranscript(
+    rec: ClaudeDesktopRecord,
+    run: ActiveRun,
+    parsedNow?: ReturnType<typeof parseClaudeTranscriptJsonl>
+  ): boolean {
+    const parsed = parsedNow ?? this.getParsedTranscript(rec.cliSessionId)?.parsed;
+    if (!parsed) return false;
+    const now = Date.now();
+    let changed = false;
+    const parsedBgs = parsed.backgroundTasks || [];
+    for (const bg of run.backgroundTasks.values()) {
+      if (bg.status !== 'running') continue;
+      const match = parsedBgs.find(
+        (t) =>
+          Boolean(bg.taskId && (t.taskId === bg.taskId || t.id === bg.taskId)) ||
+          Boolean(bg.id && (t.id === bg.id || t.taskId === bg.id))
+      );
+      if (!match || match.status === 'running') continue;
+      bg.status = match.status;
+      bg.completedAt = match.completedAt || now;
+      if (match.preview) bg.preview = match.preview;
+      if (match.taskId) bg.taskId = match.taskId;
+      if (match.outputPath) bg.outputPath = match.outputPath;
+      if (match.durationMs !== undefined) bg.durationMs = match.durationMs;
+      changed = true;
+    }
+    const parsedSubs = parsed.subagents || [];
+    for (const [key, sa] of run.subagents.entries()) {
+      if (sa.status !== 'running') continue;
+      const match = parsedSubs.find(
+        (p) => p.id === sa.id || p.id === key || Boolean(sa.agentId && p.agentId === sa.agentId)
+      );
+      if (!match || match.status === 'running') continue;
+      sa.status = match.status;
+      sa.updatedAt = match.updatedAt || now;
+      if (match.preview) sa.preview = match.preview;
+      run.asyncSubagents?.delete(key);
+      if (sa.id !== key) run.asyncSubagents?.delete(sa.id);
+      changed = true;
+    }
+    if (changed) {
+      for (const id of Array.from(run.asyncSubagents || [])) {
+        const sa = run.subagents.get(id);
+        if (!sa || sa.status !== 'running') run.asyncSubagents?.delete(id);
+      }
+      run.asyncDoneAt = now;
+    }
+    return changed;
+  }
+
   private getParsedTranscript(
     cliSessionId: string
   ): { parsed: ReturnType<typeof parseClaudeTranscriptJsonl>; mtimeMs: number } | null {
@@ -4906,7 +4999,7 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
           status = 'waiting';
           needsInput = active.pendingNeedsInput;
           pendingQuestion = active.pendingQuestion;
-        } else if (!active.turnCompleted) {
+        } else if (!active.turnCompleted && !active.resultDeferred) {
           status = 'running';
         }
       } else if (pendingDesktopPerm) {
@@ -4930,7 +5023,8 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
         : false;
       const externalRunningSubagents = !active ? this.hasRunningSubagentMeta(r.cliSessionId) : false;
       const hasRunningSubagents = activeRunningSubagents || externalRunningSubagents;
-      if (status === 'idle' && hasRunningSubagents) status = 'running';
+      // Outliving background tasks/subagents are surfaced via hasRunningSubagents, not by keeping the
+      // main turn in `running` (the desktop shows the reply as finished while they keep running).
       if (status === 'idle' && pendingAutoResume) status = 'running';
 
       const effectiveTitle = resolveClaudeSessionTitle({
@@ -4949,10 +5043,18 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
           tailProbe?.lastUserMs || 0,
           active?.lastUserSentAt || 0
         ) || r.createdAt;
-      const unread = claudeUnreadFromFocus(
-        lastFocusedAt,
-        Number(r.raw.lastActivityAt || 0) || updatedAt
+      // Claude Desktop can rewrite local_*.json right after a bridge-driven turn finishes (it stamps
+      // `workedElsewhereAt` from its in-memory copy and reverts `lastActivityAt` to an older value), so
+      // read state must also consider the real transcript activity and the closing bridge run — otherwise
+      // listSessions reports unread=false for a reply the user never saw while detail says unread=true.
+      const lastActivityForUnread = Math.max(
+        Number(r.raw.lastActivityAt || 0) || 0,
+        Number(r.raw.workedElsewhereAt || 0) || 0,
+        tailProbe?.lastActivityMs || 0,
+        active && (active.turnCompleted || active.resultDeferred) ? active.lastStdoutAt || 0 : 0,
+        updatedAt
       );
+      const unread = claudeUnreadFromFocus(lastFocusedAt, lastActivityForUnread);
 
       out.push({
         id: prefixed,
@@ -5285,6 +5387,7 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
     let parsedNextStep: PendingQuestion | undefined;
     let parsedTailEnded = false;
     let transcriptMtimeMs = 0;
+    let parsedTranscript: ReturnType<typeof parseClaudeTranscriptJsonl> | undefined;
 
     if (transcriptPath && fs.existsSync(transcriptPath)) {
       try {
@@ -5309,6 +5412,7 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
           parsed = parseClaudeTranscriptJsonl(fs.readFileSync(transcriptPath, 'utf8'));
           this.cacheParsedTranscript(transcriptPath, st.mtimeMs, st.size, parsed);
         }
+        parsedTranscript = parsed;
         fullMessages = mergeClaudeDesktopAsides([...parsed.messages], readClaudeDesktopAsides(rec.raw), {
           seenMessageUuids: parsed.asideMessageUuids,
           seenTexts: parsed.asideTexts,
@@ -5335,7 +5439,9 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
 
     // Merge live streaming run cleanly WITHOUT EVER dropping JSONL-flushed messages or mid-turn steered user bubbles!
     let backgroundTasks: BackgroundTaskItem[] = parsedBgTasks;
+    const mainTurnCompleted = Boolean(active && (active.turnCompleted || active.resultDeferred));
     if (active) {
+      this.reconcileClaudeRunAsyncFromTranscript(rec, active, parsedTranscript);
       // Strictly use the live run's own taskPlan (never leak previous completed turn's TodoWrite!)
       taskPlan = active.taskPlan;
       if (active.subagents.size > 0) {
@@ -5401,7 +5507,7 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
         if (hasNewLiveAssistant) {
           fullMessages.push({
             ...active.assistantMessage,
-            turnComplete: active.turnCompleted && !active.pendingNeedsInput,
+            turnComplete: mainTurnCompleted && !active.pendingNeedsInput,
           });
         }
       } else if (
@@ -5423,20 +5529,20 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
           segments: liveHasMore
             ? active.assistantMessage.segments || lastMsg.segments
             : lastMsg.segments || active.assistantMessage.segments,
-          pending: !active.turnCompleted && active.assistantMessage.pending,
+          pending: !mainTurnCompleted && active.assistantMessage.pending,
           error: active.assistantMessage.error || lastMsg.error,
           limitAlert: active.assistantMessage.limitAlert || lastMsg.limitAlert,
           turnStartedAt: lastMsg.turnStartedAt || active.assistantMessage.turnStartedAt,
           ...((active.assistantMessage.autoResumed || lastMsg.autoResumed) ? { autoResumed: true } : {}),
           turnFinal: true,
-          ...(active.turnCompleted ? {} : { durationMs: undefined }),
-          turnComplete: active.turnCompleted && !active.pendingNeedsInput,
+          ...(mainTurnCompleted ? {} : { durationMs: undefined }),
+          turnComplete: mainTurnCompleted && !active.pendingNeedsInput,
         };
         // A live tail after a pre-steer JSONL tail belongs to a new segment, not the pre-steer bubble.
       } else if (hasNewLiveAssistant) {
         fullMessages = [
           ...fullMessages,
-          { ...active.assistantMessage, turnComplete: active.turnCompleted && !active.pendingNeedsInput },
+          { ...active.assistantMessage, turnComplete: mainTurnCompleted && !active.pendingNeedsInput },
         ];
       }
     }
@@ -5536,7 +5642,7 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
         // A bridge-managed run may see the AskUserQuestion tool_use in stream-json a beat before the
         // `can_use_tool` control_request arrives: never fall back to the transcript's read-only card in between.
         pendingQuestion = active.pendingQuestion;
-      } else if (!active.turnCompleted) {
+      } else if (!mainTurnCompleted) {
         status = 'running';
       }
     } else if (pendingDesktopPerm) {
@@ -5619,7 +5725,12 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
       ) || rec.createdAt;
     const unread = claudeUnreadFromFocus(
       lastFocusedAt,
-      Math.max(Number(rec.raw.lastActivityAt || 0), lastMessageTs, updatedAt)
+      Math.max(
+        Number(rec.raw.lastActivityAt || 0),
+        Number(rec.raw.workedElsewhereAt || 0),
+        lastMessageTs,
+        updatedAt
+      )
     );
 
     const summary: SessionSummary = {
@@ -5659,8 +5770,9 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
       subagents.some((sa) => sa.status === 'running') ||
       backgroundTasks.some((bg) => bg.status === 'running');
     if (hasRunningSubagents) {
+      // Background work that outlived the main turn stays visible (capsule / Home indicator), but the
+      // reply itself is already finished: keep status idle so no Thinking / Writing response placeholder spins.
       summary.hasRunningSubagents = true;
-      if (summary.status === 'idle') summary.status = 'running';
     }
     const effectiveStatus = summary.status;
     const liveStatusSource = active?.assistantMessage || (lastMergedMsg?.role === 'assistant' ? lastMergedMsg : undefined);
@@ -5833,7 +5945,11 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
     if (!exe) throw new Error('未找到 Claude Desktop 内置 claude.exe');
 
     const cwd = rec.cwd && fs.existsSync(rec.cwd) ? rec.cwd : os.homedir();
-    const effectivePerm = permissionMode || rec.permissionMode || this.preferredNewPermissionMode || 'bypassPermissions';
+    const rawPerm = permissionMode || rec.permissionMode || this.preferredNewPermissionMode || 'bypassPermissions';
+    const effectivePerm =
+      rawPerm === 'default' || Object.prototype.hasOwnProperty.call(CLAUDE_PERMISSION_META, rawPerm)
+        ? rawPerm
+        : 'bypassPermissions';
     // Persistent bidirectional NDJSON protocol matching Claude Desktop 3p (supports mid-turn steering + get_context_usage RPC!)
     const args = [
       '--print',
@@ -5874,8 +5990,8 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
     // Claude CLI talks to the upstream directly (bypassing CC Switch's local proxy), so translate
     // Claude catalog/alias ids (e.g. claude-opus-5-6) to the real routed model (e.g. kimi-k3.1-pro[1M]).
     const cliModel = resolveClaudeUpstreamModelId(modelId, upstream, { officialSelected });
-    if (cliModel) args.push('--model', cliModel);
-    if (effort) args.push('--effort', effort);
+    if (cliModel && !cliModel.startsWith('-') && !/[\r\n\0]/.test(cliModel)) args.push('--model', cliModel);
+    if (effort && /^(low|medium|high|max|xhigh|minimal)$/i.test(effort)) args.push('--effort', effort);
 
     const spawnEnv: NodeJS.ProcessEnv = { ...process.env };
     let tempSettingsFile: string | null = null;
@@ -6070,6 +6186,10 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
       Array.from(run.subagents.values()).some((sa) => sa.status === 'running') ||
       Array.from(run.backgroundTasks.values()).some((bg) => bg.status === 'running');
 
+    const markLiveTurnActive = () => {
+      if (markClaudeRunActive(run)) this.events?.onSnapshotDirty();
+    };
+
     // Ask Claude Desktop's native title generator as soon as the first turn actually starts streaming
     // (desktop names new sessions within ~1s; waiting for turn end left long first turns on the raw
     // fallback title for many minutes). completeTurn keeps calling this as a retry/fallback.
@@ -6101,6 +6221,7 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
 
     const completeTurn = (nowTs: number, reason = 'result') => {
       bridgeLog('claude', `complete session=${rec.sessionId} pid=${child.pid ?? '?'} reason=${reason} hasReply=${Boolean(run.assistantMessage.content.trim())} steps=${run.assistantMessage.steps?.length ?? 0}`);
+      this.reconcileClaudeRunAsyncFromTranscript(rec, run);
       // Old outcomes are cleared by the caller for a successful result only — clearing unconditionally
       // here wiped the error/interrupted outcome that the same result event had just recorded.
       if (hasOutlivingAsyncWork()) {
@@ -6161,6 +6282,10 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
       if (run.turnCompleted) return;
       if (run.closing) return;
       if (run.resultDeferred) {
+        if (this.reconcileClaudeRunAsyncFromTranscript(rec, run)) {
+          emitUpdate(true);
+          this.events?.onSnapshotDirty();
+        }
         const nowTs = Date.now();
         if (
           isClaudeDeferredWatchdogStale({
@@ -6308,10 +6433,18 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
           if (ev.type === 'stream_event') {
             requestClaudeTitle('early');
             const inner = (ev.event as Record<string, unknown>) || {};
+            if (
+              run.resultDeferred &&
+              (inner.type === 'message_start' ||
+                inner.type === 'content_block_start' ||
+                inner.type === 'content_block_delta')
+            ) {
+              markLiveTurnActive();
+            }
             if (inner.type === 'content_block_delta') {
               const delta = (inner.delta as Record<string, unknown>) || {};
               if (delta.type === 'text_delta' && typeof delta.text === 'string') {
-                run.turnCompleted = false;
+                markLiveTurnActive();
                 run.pendingNeedsInput = undefined;
                 if (run.pendingApprovalRequest) {
                   run.pendingApprovalRequest = undefined;
@@ -6330,7 +6463,7 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
                 run.assistantMessage.timestamp = Date.now();
                 emitUpdate(false);
               } else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
-                run.turnCompleted = false;
+                markLiveTurnActive();
                 run.pendingNeedsInput = undefined;
                 if (run.pendingApprovalRequest) {
                   run.pendingApprovalRequest = undefined;
@@ -6713,7 +6846,7 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
               continue;
             }
             requestClaudeTitle('early');
-            run.turnCompleted = false;
+            markLiveTurnActive();
             applyClaudeLiveAssistantBlocks(run.assistantMessage, blocks, (b) => {
                 // Close any active thinking step once a tool call fires
                 for (const s of run.assistantMessage.steps || []) {
@@ -6895,6 +7028,7 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
             }
             // Background commands (run_in_background) and async subagents keep claude.exe alive past `result`:
             // wait for their task-notifications instead of closing stdin (which interrupts them mid-flight).
+            this.reconcileClaudeRunAsyncFromTranscript(rec, run);
             const stillRunningAsync =
               Array.from(run.subagents.values()).some((sa) => sa.status === 'running') ||
               Array.from(run.backgroundTasks.values()).some((bg) => bg.status === 'running');
@@ -8089,9 +8223,9 @@ export class ClaudeDesktopAdapter implements DesktopAdapter {
     const effectiveModel = payload.modelId || rec.model;
     const { upstream, officialSelected } = currentUpstreamState;
     const cliModel = resolveClaudeUpstreamModelId(effectiveModel, upstream, { officialSelected });
-    if (cliModel) args.push('--model', cliModel);
+    if (cliModel && !cliModel.startsWith('-') && !/[\r\n\0]/.test(cliModel)) args.push('--model', cliModel);
     const effectiveEffort = payload.effort || rec.effort;
-    if (effectiveEffort) args.push('--effort', effectiveEffort);
+    if (effectiveEffort && /^(low|medium|high|max|xhigh|minimal)$/i.test(effectiveEffort)) args.push('--effort', effectiveEffort);
 
     const spawnEnv: NodeJS.ProcessEnv = { ...process.env };
     let tempSettingsFile: string | null = null;

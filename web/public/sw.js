@@ -1,4 +1,4 @@
-const CACHE_NAME = 'multiagent-mobile-v70';
+const CACHE_NAME = 'multiagent-mobile-v80';
 // Filled at build time by vite.config.ts with the current hashed JS/CSS bundles, so the app shell
 // (HTML + its JS/CSS) is fully available offline right after the very first load.
 const PRECACHE_ASSETS = [];
@@ -14,6 +14,67 @@ const SHELL_URLS = [
 ];
 
 let activeClientSessionId = '';
+const recentAlertIds = new Set();
+
+function rememberAlertId(alertId) {
+  if (!alertId || typeof alertId !== 'string') return;
+  if (recentAlertIds.size >= 60) {
+    const oldest = recentAlertIds.values().next().value;
+    if (oldest) recentAlertIds.delete(oldest);
+  }
+  recentAlertIds.add(alertId);
+}
+
+function agentIconFor(agent) {
+  if (agent === 'antigravity') return '/icons/agents/antigravity.png';
+  if (agent === 'claude') return '/icons/agents/claude-code.png';
+  if (agent === 'codex') return '/icons/agents/codex.png';
+  return '/icons/icon-192.png';
+}
+
+function formatClockTime(ts) {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+/**
+ * Completion pushes carry the original finish time (`payload.ts`). If the push service / OS held the
+ * message for a while, label it with when the turn actually finished instead of pretending it just
+ * happened — and mark clearly delayed deliveries so old tasks don't look like fresh completions.
+ */
+function buildPushPresentation(payload, now = Date.now()) {
+  const kind = payload.kind || 'completed';
+  const doneAt = Number(payload.ts) > 0 ? Number(payload.ts) : 0;
+  let body = payload.body;
+  if (kind === 'completed' && doneAt > 0) {
+    const clock = formatClockTime(doneAt);
+    if (clock) {
+      const delayed = now - doneAt > 60_000;
+      body = `${clock} 完成${delayed ? '（延迟送达）' : ''} · ${payload.body}`;
+    }
+  }
+  return { title: payload.title, body, doneAt };
+}
+
+function swUrlBase64ToUint8Array(base64Url) {
+  const padding = '='.repeat((4 - (base64Url.length % 4)) % 4);
+  const base64 = (base64Url + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = atob(base64);
+  const out = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; i++) out[i] = rawData.charCodeAt(i);
+  return out;
+}
+
+function swArrayBufferToBase64Url(buf) {
+  if (!buf) return '';
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
 
 async function clearNotificationsForSession(sessionId, clearAll = false) {
   try {
@@ -37,6 +98,8 @@ self.addEventListener('message', (event) => {
     }
   } else if (msg.type === 'CLEAR_NOTIFICATIONS') {
     event.waitUntil(clearNotificationsForSession(msg.sessionId || '', Boolean(msg.all)));
+  } else if (msg.type === 'MARK_ALERT_SHOWN') {
+    rememberAlertId(msg.alertId);
   }
 });
 
@@ -147,25 +210,113 @@ self.addEventListener('fetch', (event) => {
   );
 });
 
-// Browser/Web Push system notifications are disabled: alerts are shown only as the in-app
-// clickable capsule. Any lingering push (e.g. queued before the client unsubscribed) is swallowed
-// and the subscription is dropped so future pushes stop; rotated subscriptions are never re-created.
+// Web Push: show a real system notification even when the PWA is backgrounded or closed.
+// Tapping it opens the installed PWA straight into the session (#chat/<sessionId>) via notificationclick.
 self.addEventListener('push', (event) => {
+  let payload = {
+    title: 'MultiAgent 通知',
+    body: '桌面 Agent 状态已更新',
+    tag: 'multiagent-alert',
+    url: '/',
+    sessionId: '',
+    agent: '',
+    kind: 'completed',
+    ts: 0,
+    alertId: '',
+  };
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      payload = { ...payload, ...parsed };
+    } catch {
+      const txt = event.data.text();
+      if (txt) payload.body = txt;
+    }
+  }
+  const receivedAt = Date.now();
+  const presented = buildPushPresentation(payload, receivedAt);
+  const options = {
+    body: presented.body,
+    icon: agentIconFor(payload.agent),
+    badge: '/icons/icon-192.png',
+    tag: payload.tag || (payload.sessionId ? `multiagent:${payload.sessionId}` : 'multiagent-alert'),
+    renotify: true,
+    data: {
+      url: payload.url || '/',
+      sessionId: payload.sessionId || '',
+      agent: payload.agent || '',
+      kind: payload.kind || 'completed',
+      doneAt: presented.doneAt,
+      alertId: payload.alertId || '',
+    },
+  };
+  if (presented.doneAt > 0) options.timestamp = presented.doneAt;
+
+  // Always show a visible notification (WebKit requires it; Chrome Android too), never silently skip.
+  // If the page already showed this exact alert locally via the WebSocket (bypassing a delayed FCM push),
+  // replace it quietly with the same tag instead of popping a second time.
   event.waitUntil(
     (async () => {
+      let displayError = '';
       try {
-        const sub = await self.registration.pushManager?.getSubscription?.();
-        if (sub) await sub.unsubscribe();
+        let alreadyShown = Boolean(payload.alertId && recentAlertIds.has(payload.alertId));
+        if (!alreadyShown && payload.alertId) {
+          try {
+            const existing = await self.registration.getNotifications({ tag: options.tag });
+            alreadyShown = existing.some((n) => n.data && n.data.alertId === payload.alertId);
+          } catch {}
+        }
+        if (payload.alertId) rememberAlertId(payload.alertId);
+        if (alreadyShown) {
+          options.renotify = false;
+          options.silent = true;
+        }
+        await self.registration.showNotification(presented.title, options);
+      } catch (err) {
+        displayError = err && err.message ? String(err.message) : String(err);
+      }
+      const displayedAt = Date.now();
+      if (!payload.alertId) return;
+      try {
+        await fetch('/api/push/receipt', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            alertId: payload.alertId,
+            receivedAt,
+            displayedAt,
+            displayError,
+            swVersion: CACHE_NAME,
+          }),
+        });
       } catch {}
     })()
   );
 });
 
+// The browser may rotate the push subscription; re-subscribe and send the new endpoint to the Worker.
 self.addEventListener('pushsubscriptionchange', (event) => {
   event.waitUntil(
     (async () => {
       try {
-        await event.subscription?.unsubscribe?.();
+        const keyRes = await fetch('/api/push/vapid-public-key', { credentials: 'same-origin' });
+        if (!keyRes.ok) return;
+        const data = await keyRes.json();
+        if (!data || !data.publicKey) return;
+        const appKey = swUrlBase64ToUint8Array(data.publicKey);
+        const sub = await self.registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: appKey,
+        });
+        const p256dh = swArrayBufferToBase64Url(sub.getKey('p256dh'));
+        const auth = swArrayBufferToBase64Url(sub.getKey('auth'));
+        await fetch('/api/push/subscribe', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ endpoint: sub.endpoint, keys: { p256dh, auth } }),
+        });
       } catch {}
     })()
   );
@@ -186,7 +337,14 @@ self.addEventListener('notificationclick', (event) => {
         }
       }
       if (self.clients.openWindow) {
-        return self.clients.openWindow(targetUrl);
+        let safeUrl = '/';
+        try {
+          const parsed = new URL(targetUrl, self.location.origin);
+          if (parsed.origin === self.location.origin) {
+            safeUrl = `${parsed.pathname}${parsed.search}${parsed.hash}` || '/';
+          }
+        } catch {}
+        return self.clients.openWindow(safeUrl);
       }
       return undefined;
     })

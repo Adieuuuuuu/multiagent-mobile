@@ -8,15 +8,15 @@ export const BRIDGE_ROOT = path.resolve(__dirname, '..');
 export const PROJECT_ROOT = path.resolve(BRIDGE_ROOT, '..');
 export const LEGACY_UPLOADS_DIR = path.resolve(os.homedir(), 'Downloads', 'MultiAgent-Uploads');
 export const DEFAULT_UPLOADS_DIR = path.resolve(
-  process.env.MULTIAGENT_UPLOAD_DIR || path.resolve(PROJECT_ROOT, 'Upload Files')
+  process.env.MULTIAGENT_UPLOAD_DIR || path.resolve(PROJECT_ROOT, '..', 'Upload Files')
 );
 
 export function defaultBridgeCacheDir(uploadsDir = DEFAULT_UPLOADS_DIR): string {
   return path.join(uploadsDir, '.cache');
 }
 
-// Bridge scratch caches (image thumbnails, rendered PDF pages) live under Upload Files/.cache in the
-// repo directory, not the system temp folder. MULTIAGENT_CACHE_DIR is only for explicit overrides.
+// Bridge scratch caches (image thumbnails, rendered PDF pages) live under Upload Files/.cache on D:,
+// not the small C: system temp. MULTIAGENT_CACHE_DIR is only for tests/packaged overrides.
 export const BRIDGE_CACHE_DIR = path.resolve(
   process.env.MULTIAGENT_CACHE_DIR || defaultBridgeCacheDir()
 );
@@ -43,7 +43,13 @@ export function pruneBridgeCacheDirs(maxAgeMs = 14 * 24 * 60 * 60_000, cacheDir 
 
 export function isAllowedUploadPath(filePath: string): boolean {
   if (!filePath) return false;
-  const resolved = path.resolve(filePath).toLowerCase();
+  let candidate = path.resolve(filePath);
+  try {
+    if (fs.existsSync(candidate)) candidate = fs.realpathSync(candidate);
+  } catch {
+    return false;
+  }
+  const resolved = candidate.toLowerCase();
   // Scratch caches live inside Upload Files/.cache but are never valid upload targets.
   const reservedCaches = [path.join(BRIDGE_CACHE_DIR), path.join(DEFAULT_UPLOADS_DIR, '.cache')].map(
     (r) => `${path.resolve(r).toLowerCase()}${path.sep}`
@@ -88,12 +94,6 @@ export function loadBridgeConfig(): BridgeConfig {
 
   const pick = (key: string, fallback = ''): string =>
     process.env[key] ?? bridgeEnv[key] ?? devVars[key] ?? fallback;
-
-  // Project/folder and file-preview helpers read these lazily, so mirror .dev.vars / bridge/.env overrides into env.
-  const projectsRoot = pick('MULTIAGENT_PROJECTS_ROOT', '').trim();
-  if (projectsRoot) process.env.MULTIAGENT_PROJECTS_ROOT = projectsRoot;
-  const extraReadRoots = pick('MULTIAGENT_EXTRA_READ_ROOTS', '').trim();
-  if (extraReadRoots) process.env.MULTIAGENT_EXTRA_READ_ROOTS = extraReadRoots;
 
   const rawHost = pick('HOST_NAME', os.hostname());
   // Keep host pill clean and compact like Antigravity PWA

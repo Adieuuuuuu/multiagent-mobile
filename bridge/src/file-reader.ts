@@ -368,7 +368,7 @@ export function isClaudeScratchWorkspacePath(p: string | undefined | null): bool
 
 /** Text-level credential guard used as a last line of defense for generic preview/download paths. */
 const CREDENTIAL_TEXT_RE =
-  /(?:ANTHROPIC_(?:API_KEY|AUTH_TOKEN)|OPENAI_API_KEY|DEEPSEEK_API_KEY|GOOGLE_API_KEY|GEMINI_API_KEY|BRIDGE_TOKEN|APP_PASSCODE|SESSION_SECRET)\s*[:=]\s*["']?[A-Za-z0-9_\-[\]{}+/=]{16,}|"(?:authToken|apiKey|accessToken|refreshToken|auth_token|api_key)"\s*:\s*"[A-Za-z0-9_\-[\]{}+/=]{16,}|sk-(?:ant-)?[A-Za-z0-9_-]{20,}/;
+  /(?:ANTHROPIC_(?:API_KEY|AUTH_TOKEN)|OPENAI_API_KEY|DEEPSEEK_API_KEY|GOOGLE_API_KEY|GEMINI_API_KEY|BRIDGE_TOKEN|APP_PASSCODE|SESSION_SECRET)["']?\s*[:=]\s*["']?[A-Za-z0-9_\-[\]{}+/=]{16,}|"(?:authToken|apiKey|accessToken|refreshToken|auth_token|api_key)"\s*:\s*"[A-Za-z0-9_\-[\]{}+/=]{16,}|sk-(?:ant-)?[A-Za-z0-9_-]{20,}/;
 export function containsCredentialLikeText(text: string): boolean {
   return CREDENTIAL_TEXT_RE.test(text);
 }
@@ -393,9 +393,11 @@ export function isPlausibleProjectPath(projectPath?: string): boolean {
     const home = path.resolve(os.homedir()).toLowerCase().replace(/[\\/]+$/, '');
     // Never the home directory itself, an ancestor of home (C:\Users, C:\), or its parent tree.
     if (lower === home || home.startsWith(`${lower}${path.sep}`)) return false;
+    const segments = lower.split(/[\\/]+/).filter(Boolean);
+    // Bridge temporary Claude upstream settings contain live API keys under os.tmpdir().
+    if (segments.includes('multiagent-claude-cfg')) return false;
     const tmpRoot = path.resolve(os.tmpdir()).toLowerCase().replace(/[\\/]+$/, '');
     if (lower === tmpRoot || lower.startsWith(`${tmpRoot}${path.sep}`)) return true;
-    const segments = lower.split(/[\\/]+/).filter(Boolean);
     if (segments.some((s) => SENSITIVE_DIR_SEGMENTS.has(s))) return false;
     if (
       segments.some((s) =>
@@ -618,6 +620,7 @@ export function isSensitiveFilePath(filePath: string): boolean {
   const underTemp = lower === tmpRoot || lower.startsWith(`${tmpRoot}${path.sep}`);
   const underScratch = isClaudeScratchWorkspacePath(lower);
   const segments = lower.split(/[\\/]+/).filter(Boolean);
+  if (segments.includes('multiagent-claude-cfg')) return true;
   if (
     !underTemp &&
     segments.some((s) => SENSITIVE_DIR_SEGMENTS.has(s) && !(underScratch && s === 'appdata'))

@@ -12,7 +12,15 @@ import type {
 } from '../../shared/protocol.js';
 import { sessionSummaryListSignature } from '../../shared/format.js';
 import { applySnapshotPatch, diffHostSnapshots, estimatePatchBytes } from '../../shared/snapshot-diff.js';
-import type { StoredPushSubscription } from './web-push.js';
+import {
+  generateVapidKeyPair,
+  isAllowedPushEndpoint,
+  isValidPushSubscriptionKeys,
+  sendWebPush,
+  type StoredPushSubscription,
+  type StoredVapidKeys,
+  type WebPushPayload,
+} from './web-push.js';
 
 interface PendingBridgeRpc {
   resolve: (data: unknown) => void;
@@ -21,11 +29,14 @@ interface PendingBridgeRpc {
 }
 
 const STORAGE_SNAPSHOT_KEY = 'last_snapshot_v1';
-const VALID_SESSION_ID = /^(antigravity|claude|codex):[^\s/\\]{1,180}$/;
+const VALID_SESSION_ID = /^(antigravity|claude|codex):(?!\.\.?$)(?!.*\.\.)[^\s/\\]{1,180}$/;
 const STORAGE_CACHED_AT_KEY = 'last_cached_at_v1';
 const STORAGE_SNAPSHOT_PERSIST_AT_KEY = 'last_snapshot_persist_at_v1';
+const STORAGE_VAPID_KEY = 'vapid_keys_v1';
 const STORAGE_PUSH_SUBS_KEY = 'push_subs_v1';
 const STORAGE_PUSH_DIAG_KEY = 'push_diag_v1';
+const MAX_PUSH_SUBS = 8;
+const MAX_PUSH_DIAG = 30;
 const STORAGE_BRIDGE_WAKE_KEY = 'bridge_wake_v1';
 const STORAGE_RATE_LIMIT_KEY = 'auth_rate_limit_v1';
 const MAX_MULTI_SUBSCRIBED_SESSIONS = 16;
@@ -131,6 +142,7 @@ export class RelayHub {
   private globalAuthFailCount = 0;
   private globalAuthWindowResetAt = 0;
   private globalAuthLockedUntil = 0;
+  private vapidKeys: StoredVapidKeys | null = null;
   private pushSubs: StoredPushSubscription[] = [];
   private pushDiag: PushDiagEntry[] = [];
   private sentAlertIds = new Set<string>();
@@ -140,10 +152,11 @@ export class RelayHub {
   private async ensureLoaded(): Promise<void> {
     if (!this.initPromise) {
       this.initPromise = (async () => {
-        const [snap, cachedAt, persistAt, subs, diag, bridgeWake, rateLimit] = await Promise.all([
+        const [snap, cachedAt, persistAt, vapid, subs, diag, bridgeWake, rateLimit] = await Promise.all([
           this.state.storage.get<HostSnapshot>(STORAGE_SNAPSHOT_KEY),
           this.state.storage.get<number>(STORAGE_CACHED_AT_KEY),
           this.state.storage.get<number>(STORAGE_SNAPSHOT_PERSIST_AT_KEY),
+          this.state.storage.get<StoredVapidKeys>(STORAGE_VAPID_KEY),
           this.state.storage.get<StoredPushSubscription[]>(STORAGE_PUSH_SUBS_KEY),
           this.state.storage.get<PushDiagEntry[]>(STORAGE_PUSH_DIAG_KEY),
           this.state.storage.get<{ deadlineAt?: number }>(STORAGE_BRIDGE_WAKE_KEY),
@@ -153,6 +166,7 @@ export class RelayHub {
         if (typeof cachedAt === 'number' && !this.cachedAt) this.cachedAt = cachedAt;
         if (typeof persistAt === 'number') this.lastSnapshotPersistAt = Math.max(this.lastSnapshotPersistAt, persistAt);
         else if (typeof cachedAt === 'number') this.lastSnapshotPersistAt = Math.max(this.lastSnapshotPersistAt, cachedAt);
+        if (vapid) this.vapidKeys = vapid;
         if (Array.isArray(subs)) this.pushSubs = subs;
         if (Array.isArray(diag)) this.pushDiag = diag;
         if (rateLimit && typeof rateLimit === 'object') {
@@ -751,13 +765,109 @@ export class RelayHub {
     });
   }
 
+  private async ensureVapidKeys(): Promise<StoredVapidKeys> {
+    if (this.vapidKeys) return this.vapidKeys;
+    const generated = await generateVapidKeyPair();
+    this.vapidKeys = generated;
+    await this.state.storage.put(STORAGE_VAPID_KEY, generated);
+    return generated;
+  }
+
+  private async dispatchPushPayload(payload: WebPushPayload): Promise<{
+    sent: number;
+    failed: number;
+    expiredRemoved: number;
+    errors: string[];
+  }> {
+    if (this.pushSubs.length === 0) {
+      return { sent: 0, failed: 0, expiredRemoved: 0, errors: [] };
+    }
+    const vapid = await this.ensureVapidKeys();
+    const results = await Promise.all(
+      this.pushSubs.map(async (sub) => ({ sub, res: await sendWebPush(sub, payload, vapid) }))
+    );
+    let sent = 0;
+    let failed = 0;
+    const expiredEndpoints = new Set<string>();
+    const errors: string[] = [];
+    for (const { sub, res } of results) {
+      if (res.ok) {
+        sent++;
+      } else {
+        failed++;
+        if (res.expired) expiredEndpoints.add(sub.endpoint);
+        if (res.error) errors.push(res.error);
+      }
+    }
+    if (expiredEndpoints.size > 0) {
+      this.pushSubs = this.pushSubs.filter((s) => !expiredEndpoints.has(s.endpoint));
+      await this.state.storage.put(STORAGE_PUSH_SUBS_KEY, this.pushSubs).catch(() => {});
+    }
+    return { sent, failed, expiredRemoved: expiredEndpoints.size, errors };
+  }
+
+  /**
+   * Dispatch a push and keep a delivery trace (worker sent time → push service result → SW received/displayed time)
+   * so a delayed notification can be attributed to the right layer instead of guessing.
+   */
+  private async sendPushTracked(args: {
+    id: string;
+    sessionId?: string;
+    kind: string;
+    title: string;
+    payload: WebPushPayload;
+  }): Promise<{ sent: number; failed: number; expiredRemoved: number; errors: string[] }> {
+    const entry: PushDiagEntry = {
+      id: args.id,
+      sessionId: args.sessionId,
+      kind: args.kind,
+      title: args.title.slice(0, 80),
+      eventTs: args.payload.ts || Date.now(),
+      sentAt: Date.now(),
+      sent: 0,
+      failed: 0,
+      errors: [],
+    };
+    this.pushDiag = [entry, ...this.pushDiag.filter((e) => e.id !== entry.id)].slice(0, MAX_PUSH_DIAG);
+    await this.state.storage.put(STORAGE_PUSH_DIAG_KEY, this.pushDiag).catch(() => {});
+
+    let stats = { sent: 0, failed: 0, expiredRemoved: 0, errors: [] as string[] };
+    try {
+      stats = await this.dispatchPushPayload(args.payload);
+    } catch (err) {
+      stats.errors = [err instanceof Error ? err.message : String(err)];
+    }
+    entry.sent = stats.sent;
+    entry.failed = stats.failed;
+    entry.errors = stats.errors.slice(0, 3);
+    entry.dispatchedAt = Date.now();
+    await this.state.storage.put(STORAGE_PUSH_DIAG_KEY, this.pushDiag).catch(() => {});
+    return stats;
+  }
+
   private async handleBridgeAlertEvent(event: BridgeAlertEvent): Promise<void> {
     if (!event?.id || this.sentAlertIds.has(event.id)) return;
     if (this.sentAlertIds.size > 200) this.sentAlertIds.clear();
     this.sentAlertIds.add(event.id);
-    // Browser/OS Web Push is intentionally disabled: alerts are delivered only as the in-app capsule
-    // (alert_event over the open WebSocket), so no system notification popups are triggered.
     this.broadcastToClients({ type: 'alert_event', event });
+    const url = event.sessionId ? `/#chat/${encodeURIComponent(event.sessionId)}` : '/';
+    await this.sendPushTracked({
+      id: event.id,
+      sessionId: event.sessionId,
+      kind: event.kind,
+      title: event.title,
+      payload: {
+        title: event.title,
+        body: event.body,
+        tag: event.sessionId ? `multiagent:${event.sessionId}` : `multiagent:${event.kind}`,
+        url,
+        sessionId: event.sessionId,
+        agent: event.agent,
+        kind: event.kind,
+        ts: event.ts,
+        alertId: event.id,
+      },
+    });
   }
 
   private async handleBridgeSocket(server: WebSocket): Promise<void> {
@@ -1124,25 +1234,34 @@ export class RelayHub {
 
     // Web Push VAPID public key & subscription management
     if (url.pathname === '/push/vapid-key' && request.method === 'GET') {
-      // Web Push is disabled: alerts stay in-app (capsule) only.
-      return Response.json(
-        {
-          ok: false,
-          disabled: true,
-          publicKey: '',
-          subscriptionCount: this.pushSubs.length,
-          error: '浏览器系统推送已关闭，提醒仅在应用内显示',
-        },
-        { status: 410 }
-      );
+      const vapid = await this.ensureVapidKeys();
+      return Response.json({ publicKey: vapid.publicKey, subscriptionCount: this.pushSubs.length });
     }
 
     if (url.pathname === '/push/subscribe' && request.method === 'POST') {
-      // Web Push is disabled: reject new subscriptions so stale clients stop pushing to the server.
-      return Response.json(
-        { ok: false, disabled: true, subscriptionCount: this.pushSubs.length, error: '浏览器系统推送已关闭，提醒仅在应用内显示' },
-        { status: 410 }
-      );
+      const body = (await request.json()) as {
+        endpoint?: string;
+        keys?: { p256dh?: string; auth?: string };
+        userAgent?: string;
+      };
+      if (
+        !body.endpoint ||
+        !body.keys?.p256dh ||
+        !body.keys?.auth ||
+        !isAllowedPushEndpoint(body.endpoint) ||
+        !isValidPushSubscriptionKeys(body.keys.p256dh, body.keys.auth)
+      ) {
+        return Response.json({ ok: false, error: '无效的推送订阅参数' }, { status: 400 });
+      }
+      const next: StoredPushSubscription = {
+        endpoint: body.endpoint,
+        keys: { p256dh: body.keys.p256dh, auth: body.keys.auth },
+        createdAt: Date.now(),
+        userAgent: body.userAgent?.slice(0, 140),
+      };
+      this.pushSubs = [next, ...this.pushSubs.filter((s) => s.endpoint !== next.endpoint)].slice(0, MAX_PUSH_SUBS);
+      await this.state.storage.put(STORAGE_PUSH_SUBS_KEY, this.pushSubs);
+      return Response.json({ ok: true, subscriptionCount: this.pushSubs.length });
     }
 
     if (url.pathname === '/push/unsubscribe' && request.method === 'POST') {
@@ -1157,16 +1276,22 @@ export class RelayHub {
     }
 
     if (url.pathname === '/push/test' && request.method === 'POST') {
-      // Web Push is disabled: alerts stay in-app (capsule) only.
-      return Response.json({
-        ok: false,
-        error: '浏览器系统推送已关闭，提醒仅在应用内显示',
-        sent: 0,
-        failed: 0,
-        expiredRemoved: 0,
-        errors: [],
-        subscriptionCount: this.pushSubs.length,
+      const ts = Date.now();
+      const stats = await this.sendPushTracked({
+        id: `test:${ts}`,
+        kind: 'test',
+        title: 'MultiAgent 通知已就绪',
+        payload: {
+          title: 'MultiAgent 通知已就绪',
+          body: '后台任务完成或需要你回复时，将通过此通道向你推送提醒。',
+          tag: 'multiagent-test',
+          url: '/',
+          kind: 'test',
+          ts,
+          alertId: `test:${ts}`,
+        },
       });
+      return Response.json({ ok: stats.sent > 0, ...stats, subscriptionCount: this.pushSubs.length });
     }
 
     if (url.pathname === '/push/receipt' && request.method === 'POST') {

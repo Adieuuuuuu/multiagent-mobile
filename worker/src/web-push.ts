@@ -35,6 +35,55 @@ export interface WebPushPayload {
 // we want it delivered late (labeled with its real finish time by the SW) rather than silently dropped.
 export const WEB_PUSH_TTL_SECONDS = 3600;
 
+const ALLOWED_PUSH_EXACT_HOSTS = new Set([
+  'fcm.googleapis.com',
+  'android.googleapis.com',
+  'jmt17.google.com',
+  'updates.push.services.mozilla.com',
+  'web.push.apple.com',
+]);
+
+const ALLOWED_PUSH_HOST_SUFFIXES = [
+  '.push.apple.com',
+  '.push.services.mozilla.com',
+  '.notify.windows.com',
+  '.push.samsungosp.com',
+];
+
+/**
+ * SSRF guard for Web Push subscription endpoints: only allow standard browser push service hosts over
+ * HTTPS on the default port with no embedded credentials and never the Worker's own origin.
+ */
+export function isAllowedPushEndpoint(endpoint: string, selfOrigin?: string): boolean {
+  if (!endpoint || endpoint.length > 1000) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.port && parsed.port !== '443') return false;
+  if (selfOrigin && parsed.origin === selfOrigin) return false;
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  if (ALLOWED_PUSH_EXACT_HOSTS.has(host)) return true;
+  return ALLOWED_PUSH_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix) && host.length > suffix.length);
+}
+
+/** Validate RFC 8291 PushSubscription key shapes (65-byte uncompressed P-256 point + 16-byte auth secret). */
+export function isValidPushSubscriptionKeys(p256dh: string, auth: string): boolean {
+  if (!p256dh || !auth || p256dh.length > 160 || auth.length > 64) return false;
+  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(p256dh) || !/^[A-Za-z0-9_-]+={0,2}$/.test(auth)) return false;
+  try {
+    const pub = base64UrlDecode(p256dh);
+    const secret = base64UrlDecode(auth);
+    return pub.byteLength === 65 && pub[0] === 0x04 && secret.byteLength === 16;
+  } catch {
+    return false;
+  }
+}
+
 const textEncoder = new TextEncoder();
 
 export function base64UrlEncode(bytes: Uint8Array): string {
@@ -207,12 +256,16 @@ export async function sendWebPush(
   payload: WebPushPayload,
   vapid: StoredVapidKeys
 ): Promise<{ ok: boolean; status: number; expired: boolean; error?: string }> {
+  if (!isAllowedPushEndpoint(subscription.endpoint)) {
+    return { ok: false, status: 0, expired: true, error: 'Blocked push endpoint' };
+  }
   try {
     const plaintext = textEncoder.encode(JSON.stringify(payload));
     const body = await encryptWebPushPayload(plaintext, subscription.keys.p256dh, subscription.keys.auth);
     const authHeader = await createVapidAuthHeader(subscription.endpoint, vapid);
     const res = await fetch(subscription.endpoint, {
       method: 'POST',
+      redirect: 'error',
       headers: {
         Authorization: authHeader,
         'Content-Encoding': 'aes128gcm',
@@ -225,12 +278,11 @@ export async function sendWebPush(
     if (res.ok || res.status === 201) {
       return { ok: true, status: res.status, expired: false };
     }
-    const errText = await res.text().catch(() => '');
     return {
       ok: false,
       status: res.status,
       expired: res.status === 404 || res.status === 410,
-      error: `HTTP ${res.status}${errText ? `: ${errText.slice(0, 120)}` : ''}`,
+      error: `HTTP ${res.status}`,
     };
   } catch (err) {
     return {

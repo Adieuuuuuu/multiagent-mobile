@@ -42,9 +42,11 @@ export function isBlockedFolderPath(dirPath: string): boolean {
     resolved = fs.realpathSync(resolved);
   } catch {}
   const lower = resolved.toLowerCase().replace(/[\\/]+$/, '');
+  const segments = lower.split(/[\\/]+/).filter(Boolean);
+  // Bridge temporary Claude upstream settings contain live API keys under os.tmpdir().
+  if (segments.includes('multiagent-claude-cfg')) return true;
   const tmpRoot = path.resolve(os.tmpdir()).toLowerCase().replace(/[\\/]+$/, '');
   if (lower === tmpRoot || lower.startsWith(`${tmpRoot}${path.sep}`)) return false;
-  const segments = lower.split(/[\\/]+/).filter(Boolean);
   if (segments.some((s) => BLOCKED_FOLDER_SEGMENTS.has(s))) return true;
   const home = path.resolve(os.homedir()).toLowerCase().replace(/[\\/]+$/, '');
   const usersRoot = path.dirname(home);
@@ -56,6 +58,11 @@ export function isBlockedFolderPath(dirPath: string): boolean {
     !lower.startsWith(`${home}${path.sep}`)
   ) {
     return true;
+  }
+  // Mirror file-reader.ts: reject hidden dot-directories directly under home (e.g. ~/.claude, ~/.codex, ~/.cc-switch).
+  if (lower.startsWith(`${home}${path.sep}`)) {
+    const first = lower.slice(home.length + 1).split(path.sep)[0];
+    if (first.startsWith('.')) return true;
   }
   return false;
 }

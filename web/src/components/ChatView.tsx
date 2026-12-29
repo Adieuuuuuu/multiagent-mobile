@@ -358,19 +358,24 @@ export function ChatView({
   const [taskDrawerMounted, setTaskDrawerMounted] = useState(false);
   const [taskDrawerClosing, setTaskDrawerClosing] = useState(false);
   const taskDrawerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const taskFloatClipRef = useRef<HTMLDivElement | null>(null);
+  const taskFloatPanelRef = useRef<HTMLDivElement | null>(null);
+  const [taskDrawerExtraHeight, setTaskDrawerExtraHeight] = useState(0);
   const [showScrollDown, setShowScrollDown] = useState(false);
   const [autoDispatchUnlockTick, setAutoDispatchUnlockTick] = useState(0);
   const [isQueueDragging, setIsQueueDragging] = useState(false);
   const [composerDockHeight, setComposerDockHeight] = useState(118);
+  const [stopPendingSessionId, setStopPendingSessionId] = useState<string | null>(null);
+  const stopInFlightRef = useRef<string | null>(null);
   const activeTurnSteps = useMemo(() => {
     const msgs = detail?.messages;
     if (!msgs || msgs.length === 0) return undefined;
     const last = msgs[msgs.length - 1];
     return last?.role === 'assistant' ? last.steps : undefined;
   }, [detail?.messages]);
-  const liveActivityText = useMemo(
-    () => resolveLiveActivityText(detail?.liveStatus, activeTurnSteps),
-    [detail?.liveStatus, activeTurnSteps]
+  const hasLiveActivitySteps = Boolean(
+    (detail?.activeSteps && detail.activeSteps.length > 0) ||
+      (activeTurnSteps && activeTurnSteps.length > 0)
   );
 
   // Instant 0ms summary from snapshot while full messages fetch!
@@ -385,6 +390,29 @@ export function ChatView({
   const permissionModes = agentCaps?.permissionModes || [];
   const isRunning = summary?.status === 'running';
   const isTurnActive = summary?.status === 'running' || summary?.status === 'cancelling';
+  const isCancelling =
+    summary?.status === 'cancelling' ||
+    (stopPendingSessionId === sessionId && summary?.status === 'running');
+  const liveActivityText = useMemo(
+    () => (isCancelling ? 'Stopping...' : resolveLiveActivityText(detail?.liveStatus, activeTurnSteps)),
+    [isCancelling, detail?.liveStatus, activeTurnSteps]
+  );
+
+  // Release optimistic stop loading once the session leaves running/cancelling, or after a 30s safety cap
+  // if the desktop never settles so the user can retry Stop instead of staying stuck disabled.
+  useEffect(() => {
+    if (stopPendingSessionId !== sessionId) return;
+    if (!isTurnActive) {
+      if (stopInFlightRef.current === sessionId) stopInFlightRef.current = null;
+      setStopPendingSessionId(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (stopInFlightRef.current === sessionId) stopInFlightRef.current = null;
+      setStopPendingSessionId((prev) => (prev === sessionId ? null : prev));
+    }, 30_000);
+    return () => clearTimeout(timer);
+  }, [stopPendingSessionId, sessionId, isTurnActive]);
 
   const savedChoice = getSavedModelChoice(sessionId);
   const [selectedModelId, setSelectedModelId] = useState<string | undefined>(
@@ -544,6 +572,36 @@ export function ChatView({
       }, 200);
     }
   }, [taskExpanded, taskDrawerMounted]);
+
+  // Measure how far the expanded Steps panel rises above the composer dock so the scroll-to-bottom FAB
+  // clears it cleanly without altering composerDockHeight or shifting the chat scroll area.
+  useLayoutEffect(() => {
+    if (!taskDrawerMounted) {
+      setTaskDrawerExtraHeight(0);
+      return;
+    }
+    const dockEl = composerDockRef.current;
+    const clipEl = taskFloatClipRef.current;
+    const panelEl = taskFloatPanelRef.current;
+    if (!dockEl || !clipEl || !panelEl) {
+      setTaskDrawerExtraHeight(0);
+      return;
+    }
+    const sync = () => {
+      const dockRect = dockEl.getBoundingClientRect();
+      const clipRect = clipEl.getBoundingClientRect();
+      // offsetHeight ignores the slide translate3d animation so we always measure the settled height.
+      const settledPanelTop = clipRect.bottom - panelEl.offsetHeight;
+      const extra = Math.max(0, Math.round(dockRect.top - settledPanelTop));
+      setTaskDrawerExtraHeight((prev) => (prev === extra ? prev : extra));
+    };
+    sync();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(dockEl);
+    ro.observe(panelEl);
+    return () => ro.disconnect();
+  }, [taskDrawerMounted, detail?.taskPlan]);
 
   // Overlays driven 100% by the History-backed navigation stack, gated by topOverlay so nested sheets unwind cleanly!
   const top = nav.topOverlay;
@@ -913,7 +971,7 @@ export function ChatView({
       return {
         steps: liveSteps,
         durationMs: last?.role === 'assistant' ? last.durationMs : undefined,
-        liveStatus: isRunning ? liveActivityText : undefined,
+        liveStatus: isTurnActive ? liveActivityText : undefined,
         messageId: last?.role === 'assistant' ? last.id : undefined,
       };
     }
@@ -923,11 +981,11 @@ export function ChatView({
     return {
       steps: found.steps || [],
       durationMs: found.durationMs,
-      liveStatus: isRunning && isLastAssistant ? liveActivityText : undefined,
+      liveStatus: isTurnActive && isLastAssistant ? liveActivityText : undefined,
       messageId: found.id,
       focusStepId: undefined as string | undefined,
     };
-  }, [activityStepParam, activitySegParam, activityMsgId, detail, isRunning, liveActivityText]);
+  }, [activityStepParam, activitySegParam, activityMsgId, detail, isTurnActive, liveActivityText]);
 
   useEffect(() => {
     setExpandedWorkIds(new Set());
@@ -2203,7 +2261,7 @@ export function ChatView({
   const lastMessage = visibleMessages[visibleMessages.length - 1];
   // Never hijack an already-completed previous assistant message during the brief turn-start gap before the new user turn arrives!
   const isLastAssistantStalePrevTurn = Boolean(
-    isRunning &&
+    isTurnActive &&
       lastMessage?.role === 'assistant' &&
       !lastMessage.pending &&
       detail?.activeTurnStartedAt &&
@@ -2214,7 +2272,7 @@ export function ChatView({
   );
   // Strictly guard on `detail` so no spurious "Worked for 1秒 / Thinking..." flashes under initial loading skeletons!
   const needsStandaloneRunningBlock = Boolean(
-    detail && isRunning && (!lastMessage || lastMessage.role === 'user' || isLastAssistantStalePrevTurn)
+    detail && isTurnActive && (!lastMessage || lastMessage.role === 'user' || isLastAssistantStalePrevTurn)
   );
   const liveTurnStartAt =
     detail?.activeTurnStartedAt ||
@@ -2464,6 +2522,23 @@ export function ChatView({
               <IconMenuArchive size={18} />
               <span className="popover-row-label">{summary.archived ? 'Unarchive' : 'Archive'}</span>
             </button>
+            <button
+              type="button"
+              className="popover-row"
+              data-testid="menu-copy-session-id-btn"
+              onClick={() => {
+                // Copy the desktop-native session ID (Claude UUID / Codex thread ID / Antigravity
+                // cascade ID) so it can be handed directly to another agent or CLI to locate the session.
+                const nativeId = summary.nativeId || summary.id;
+                nav.popOverlay();
+                void copyTextToClipboard(nativeId).then((ok) =>
+                  onNotify(ok ? '已复制会话 ID' : '复制会话 ID 失败，请检查剪贴板权限')
+                );
+              }}
+            >
+              <IconCopy size={18} />
+              <span className="popover-row-label">Copy session ID</span>
+            </button>
             <div className="popover-divider" />
             <button
               type="button"
@@ -2574,7 +2649,7 @@ export function ChatView({
         {visibleMessages.map((msg, msgIdx) => {
           const isLastMsg = msgIdx === visibleMessages.length - 1;
           const isActiveRunningMsg = Boolean(
-            isLastMsg && msg.role === 'assistant' && (msg.pending || (isRunning && !isLastAssistantStalePrevTurn))
+            isLastMsg && msg.role === 'assistant' && (msg.pending || (isTurnActive && !isLastAssistantStalePrevTurn))
           );
           const nextMsg = visibleMessages[msgIdx + 1];
           const followedBySteer = Boolean(nextMsg && nextMsg.role === 'user' && nextMsg.steer);
@@ -2836,7 +2911,7 @@ export function ChatView({
                     ) : isTurnFinal && turnDur ? (
                       <div className="turn-worked-label">Worked for {turnDur}</div>
                     ) : null
-                  ) : isTurnFinal ? (
+                  ) : isTurnFinal && !isCancelling ? (
                     <div className="turn-worked-label" data-testid="live-worked-timer">
                       <LiveWorkedLabel startAt={liveMsgStartAt} />
                     </div>
@@ -3009,19 +3084,28 @@ export function ChatView({
                     />
                   ) : null}
 
-                  {/* Live Inline Status Row directly inside the conversation stream while running! */}
-                  {isActiveRunningMsg && (
-                    <button
-                      type="button"
-                      className="inline-live-status-row"
-                      data-testid="inline-live-status"
-                      onClick={() => nav.pushOverlay(`turn-activity:${msg.id}`)}
-                    >
-                      <DotsMatrixSpinner size={14} />
-                      <span className="inline-live-status-text">{liveActivityText}</span>
-                      <IconChevron dir="right" size={14} />
-                    </button>
-                  )}
+                  {/* Live Inline Status Row directly inside the conversation stream while running or stopping! */}
+                  {isActiveRunningMsg &&
+                    (isCancelling && !hasLiveActivitySteps ? (
+                      <div
+                        className="inline-live-status-row is-pending-send is-stopping"
+                        data-testid="inline-live-status"
+                      >
+                        <DotsMatrixSpinner size={14} />
+                        <span className="inline-live-status-text">{liveActivityText}</span>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className={`inline-live-status-row${isCancelling ? ' is-stopping' : ''}`}
+                        data-testid="inline-live-status"
+                        onClick={() => nav.pushOverlay(`turn-activity:${msg.id}`)}
+                      >
+                        <DotsMatrixSpinner size={14} />
+                        <span className="inline-live-status-text">{liveActivityText}</span>
+                        <IconChevron dir="right" size={14} />
+                      </button>
+                    ))}
 
                   {/* Output / deliverable file cards collected at the end of the reply (Codex Desktop style) */}
                   {outputDeliverables.length > 0 && (
@@ -3298,19 +3382,31 @@ export function ChatView({
         {needsStandaloneRunningBlock && !pendingCreateState && (
           <div className="msg-block" data-role="assistant">
             <div className="msg-assistant">
-              <div className="turn-worked-label" data-testid="live-worked-timer">
-                <LiveWorkedLabel startAt={liveTurnStartAt} />
-              </div>
-              <button
-                type="button"
-                className="inline-live-status-row"
-                data-testid="inline-live-status"
-                onClick={() => nav.pushOverlay('turn-activity:live')}
-              >
-                <DotsMatrixSpinner size={14} />
-                <span className="inline-live-status-text">{liveActivityText}</span>
-                <IconChevron dir="right" size={14} />
-              </button>
+              {!isCancelling && (
+                <div className="turn-worked-label" data-testid="live-worked-timer">
+                  <LiveWorkedLabel startAt={liveTurnStartAt} />
+                </div>
+              )}
+              {isCancelling && !hasLiveActivitySteps ? (
+                <div
+                  className="inline-live-status-row is-pending-send is-stopping"
+                  data-testid="inline-live-status"
+                >
+                  <DotsMatrixSpinner size={14} />
+                  <span className="inline-live-status-text">{liveActivityText}</span>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className={`inline-live-status-row${isCancelling ? ' is-stopping' : ''}`}
+                  data-testid="inline-live-status"
+                  onClick={() => nav.pushOverlay('turn-activity:live')}
+                >
+                  <DotsMatrixSpinner size={14} />
+                  <span className="inline-live-status-text">{liveActivityText}</span>
+                  <IconChevron dir="right" size={14} />
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -3356,12 +3452,15 @@ export function ChatView({
           )}
         </div>
 
-        {/* Floating Scroll-to-Bottom Button anchored right above floating composer dock (hidden while initial loading) */}
+        {/* Floating Scroll-to-Bottom Button anchored right above floating composer dock (or expanded Steps panel) */}
         {showScrollDown && !(loading && !detail) && (
           <button
             type="button"
-            className="scroll-bottom-fab"
-            style={{ bottom: composerDockHeight + 12 }}
+            className={`scroll-bottom-fab ${taskExpanded && taskDrawerMounted ? 'is-task-open' : taskDrawerMounted ? 'is-task-closing' : ''}`}
+            style={{
+              bottom: composerDockHeight + 12,
+              marginBottom: taskExpanded && taskDrawerMounted ? taskDrawerExtraHeight : 0,
+            }}
             aria-label="滚动到底部"
             onClick={() => {
               const el = scrollRef.current;
@@ -3481,58 +3580,53 @@ export function ChatView({
         )}
 
         <div className={`composer-shell ${showTaskCard ? 'has-tasks' : ''} ${taskDrawerMounted ? 'tasks-open' : ''}`}>
-          {/* Item 10: Floating upward drawer with smooth open AND retract animation (no opacity fade!) */}
+          {/* Item 10: Floating upward drawer with smooth open AND retract animation (no opacity fade, no scroll-blocking backdrop!) */}
           {showTaskCard && taskPlan && taskDrawerMounted && (
-            <>
+            <div
+              ref={taskFloatClipRef}
+              className={`task-drawer-float-clip ${taskDrawerClosing ? 'is-closing' : 'is-open'}`}
+              data-testid="task-plan-float-clip"
+            >
               <div
-                className={`task-drawer-backdrop ${taskDrawerClosing ? 'is-closing' : ''}`}
-                onClick={() => setTaskExpanded(false)}
-                aria-hidden="true"
-              />
-              <div
-                className={`task-drawer-float-clip ${taskDrawerClosing ? 'is-closing' : 'is-open'}`}
-                data-testid="task-plan-float-clip"
+                ref={taskFloatPanelRef}
+                className={`task-drawer-float-panel ${taskDrawerClosing ? 'is-closing' : 'is-open'}`}
+                data-testid="task-plan-float-panel"
               >
-                <div
-                  className={`task-drawer-float-panel ${taskDrawerClosing ? 'is-closing' : 'is-open'}`}
-                  data-testid="task-plan-float-panel"
+                <button
+                  type="button"
+                  className="task-drawer-header"
+                  onClick={() => setTaskExpanded(false)}
+                  aria-expanded={true}
                 >
-                  <button
-                    type="button"
-                    className="task-drawer-header"
-                    onClick={() => setTaskExpanded(false)}
-                    aria-expanded={true}
-                  >
-                    <span className="task-drawer-icon">
-                      <TaskProgressIcon done={doneStepsCount} total={taskPlan.length} mode={taskProgressMode} size={17} />
-                    </span>
-                    <span className="task-drawer-title">{taskDrawerHeadline}</span>
-                    <span className="task-drawer-count">
-                      {doneStepsCount}/{taskPlan.length}
-                    </span>
-                    <IconChevron dir="down" size={14} />
-                  </button>
-                  <div className="task-drawer-list">
-                    {taskPlan.map((step, idx) => (
-                      <div key={`${step.title}-${idx}`} className={`task-step-row ${step.status}`}>
-                        <span className="task-step-icon">
-                          {step.status === 'done' ? (
-                            <IconCircleCheck size={17} bold />
-                          ) : step.status === 'in_progress' && isRunning ? (
-                            <DotsMatrixSpinner size={16} />
-                          ) : step.status === 'failed' ? (
-                            <IconWarningTriangle size={14} />
-                          ) : (
-                            <IconCircleEmpty size={17} bold />
-                          )}
-                        </span>
-                        <span className="task-step-label">{step.title}</span>
-                      </div>
-                    ))}
-                  </div>
+                  <span className="task-drawer-icon">
+                    <TaskProgressIcon done={doneStepsCount} total={taskPlan.length} mode={taskProgressMode} size={17} />
+                  </span>
+                  <span className="task-drawer-title">{taskDrawerHeadline}</span>
+                  <span className="task-drawer-count">
+                    {doneStepsCount}/{taskPlan.length}
+                  </span>
+                  <IconChevron dir="down" size={14} />
+                </button>
+                <div className="task-drawer-list">
+                  {taskPlan.map((step, idx) => (
+                    <div key={`${step.title}-${idx}`} className={`task-step-row ${step.status}`}>
+                      <span className="task-step-icon">
+                        {step.status === 'done' ? (
+                          <IconCircleCheck size={17} bold />
+                        ) : step.status === 'in_progress' && isRunning ? (
+                          <DotsMatrixSpinner size={16} />
+                        ) : step.status === 'failed' ? (
+                          <IconWarningTriangle size={14} />
+                        ) : (
+                          <IconCircleEmpty size={17} bold />
+                        )}
+                      </span>
+                      <span className="task-step-label">{step.title}</span>
+                    </div>
+                  ))}
                 </div>
               </div>
-            </>
+            </div>
           )}
 
           {showTaskCard && taskPlan && (
@@ -3732,7 +3826,7 @@ export function ChatView({
                   : bridgeOnline
                     ? editingMsg
                       ? '编辑消息后重新发送…'
-                      : isRunning
+                      : isTurnActive
                         ? 'Steer or ask'
                         : 'Ask anything, / for commands'
                     : '桌面主机离线（发送后将自动排队，连上后发出）'
@@ -3830,21 +3924,34 @@ export function ChatView({
                   <ProgressRing fraction={ctxFraction} size={18} strokeWidth={2.2} />
                 </button>
 
-                {isRunning && !hasDraftOrAttachments ? (
+                {(isRunning || isCancelling) && !hasDraftOrAttachments ? (
                   <button
                     type="button"
-                    className="send-circle-btn stop"
-                    aria-label="停止生成"
+                    className={`send-circle-btn ${isCancelling ? 'stopping' : 'stop'}`}
+                    data-testid="chat-stop-btn"
+                    data-stopping={isCancelling ? 'true' : undefined}
+                    disabled={isCancelling}
+                    aria-label={isCancelling ? '正在停止' : '停止生成'}
                     onClick={() => {
+                      if (isCancelling || stopInFlightRef.current === sessionId) return;
+                      const sid = sessionId;
+                      stopInFlightRef.current = sid;
+                      setStopPendingSessionId(sid);
                       cancelledTurnRef.current = true;
                       suppressRollbackTransitionRef.current = true;
                       pendingAutoDispatchRef.current = false;
-                      onCancelTurn().catch((err) =>
-                        onNotify(err instanceof Error ? err.message : '停止指令发送失败')
-                      );
+                      onCancelTurn().catch((err) => {
+                        if (stopInFlightRef.current === sid) stopInFlightRef.current = null;
+                        setStopPendingSessionId((prev) => (prev === sid ? null : prev));
+                        if (prevQueueSessionIdRef.current === sid) {
+                          cancelledTurnRef.current = false;
+                          suppressRollbackTransitionRef.current = false;
+                        }
+                        onNotify(err instanceof Error ? err.message : '停止指令发送失败');
+                      });
                     }}
                   >
-                    <span className="stop-inner-sq" />
+                    {isCancelling ? <DotsMatrixSpinner size={16} /> : <span className="stop-inner-sq" />}
                   </button>
                 ) : (
                   <button

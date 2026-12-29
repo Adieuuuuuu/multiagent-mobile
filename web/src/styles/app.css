@@ -2291,6 +2291,14 @@ button.msg-attachments-file:active {
   animation: pop-in 0.14s ease-out;
 }
 
+.scroll-bottom-fab.is-task-open {
+  transition: margin-bottom 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.scroll-bottom-fab.is-task-closing {
+  transition: margin-bottom 0.2s cubic-bezier(0.32, 0, 0.67, 0);
+}
+
 .scroll-bottom-fab:active {
   background: var(--surface-hover);
 }
@@ -3494,13 +3502,6 @@ button.question-choice:active:not(:disabled) {
   border-top: 1px solid var(--border);
 }
 
-.task-drawer-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 32;
-  background: transparent;
-}
-
 /* Invisible clip wrapper: pins the sliding panel's bottom edge to the composer-card top line
    so the open/close animation can never paint over the composer's bottom border or rounded
    corners. padding-top leaves headroom so the panel's own upward shadow is not clipped. */
@@ -3607,6 +3608,7 @@ button.question-choice:active:not(:disabled) {
   gap: 8px;
   max-height: min(44dvh, 300px);
   overflow-y: auto;
+  overscroll-behavior-y: contain;
 }
 
 .task-step-row {
@@ -4244,6 +4246,17 @@ button.question-choice:active:not(:disabled) {
   color: var(--on-danger);
 }
 
+.send-circle-btn.stopping {
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  cursor: default;
+  transition: none;
+}
+
+.send-circle-btn.stopping .dots-matrix-spinner {
+  color: currentColor;
+}
+
 .stop-inner-sq {
   width: 10px;
   height: 10px;
@@ -4255,33 +4268,46 @@ button.question-choice:active:not(:disabled) {
 /* Bottom Sheet: pure vertical slide up/down, NO scale, NO opacity fade on panel, static crisp backdrop (Item 10) */
 /* Absolute (not fixed): every sheet mounts under the full-height .nav-page / .app-shell, so it
    follows the true 100vh standalone shell instead of iOS 26's under-reported fixed viewport. */
-@keyframes sheet-backdrop-bg-in {
-  from { background-color: transparent; }
-  to { background-color: var(--backdrop); }
+@keyframes sheet-dim-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
-@keyframes sheet-backdrop-bg-out {
-  from { background-color: var(--backdrop); }
-  to { background-color: transparent; }
+@keyframes sheet-dim-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
 }
 
 .sheet-backdrop {
   position: absolute;
   inset: 0;
-  background-color: var(--backdrop);
   z-index: 60;
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
-  animation: sheet-backdrop-bg-in 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Dim sits on its own layer below the panel: drag-fading it never lowers panel opacity. */
+.sheet-dim {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background-color: var(--backdrop);
+  pointer-events: none;
+  opacity: 1;
+  animation: sheet-dim-in 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .sheet-backdrop.is-closing {
-  animation: sheet-backdrop-bg-out 0.2s cubic-bezier(0.32, 0, 0.67, 0) forwards;
   pointer-events: none;
 }
 
-.sheet-backdrop.no-enter-anim {
+.sheet-backdrop.is-closing .sheet-dim {
+  animation: sheet-dim-out 0.2s cubic-bezier(0.32, 0, 0.67, 0) forwards;
+}
+
+/* JS-driven drag transitions (inline opacity/transform) take over once a sheet has been dragged. */
+.sheet-backdrop.no-enter-anim .sheet-dim {
   animation: none;
 }
 
@@ -4291,6 +4317,8 @@ button.question-choice:active:not(:disabled) {
 }
 
 .sheet-panel {
+  position: relative;
+  z-index: 1;
   background: var(--sheet-bg);
   border-radius: 26px 26px 0 0;
   box-shadow: var(--sheet-shadow);
@@ -5888,7 +5916,7 @@ button.question-choice:active:not(:disabled) {
 
 .lightbox-backdrop.is-closing {
   animation: fade-out 0.18s ease forwards;
-  pointer-events: none;
+  /* Keep swallowing pointer events while fading so a second tap never leaks to the UI underneath. */
 }
 
 .lightbox-top-bar {
@@ -7011,6 +7039,24 @@ button.question-choice:active:not(:disabled) {
   color: var(--text-tertiary);
 }
 
+.settings-segmented-2 {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.settings-seg-btn:disabled {
+  opacity: 0.45;
+}
+
+.settings-action-row {
+  margin-top: 16px;
+  justify-content: center;
+  font-weight: 500;
+}
+
+.settings-action-row .settings-row-label {
+  flex: 0 1 auto;
+}
+
 /* Lightbox Loading Spinner (#9) & Instant 0ms Thumbnail Preview */
 .lightbox-thumb-preview {
   position: absolute;
@@ -7018,7 +7064,7 @@ button.question-choice:active:not(:disabled) {
   max-height: 100%;
   object-fit: contain;
   border-radius: 6px;
-  pointer-events: none;
+  pointer-events: auto;
   user-select: none;
   -webkit-user-select: none;
   opacity: 0.92;

@@ -269,6 +269,54 @@ class PersistentImageWorkerPool {
   }
 }
 
+const SAFE_RASTER_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif']);
+const SAFE_RASTER_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/bmp',
+  'image/avif',
+]);
+const SAFE_VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv', '.avi', '.m4v', '.3gp', '.mpg', '.mpeg']);
+const BLOCKED_MEDIA_DIR_SEGMENTS = new Set([
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.kube',
+  '.docker',
+  '.azure',
+  '.gcloud',
+  '.cc-switch',
+  'multiagent-claude-cfg',
+]);
+
+export function isSafeRasterImageMime(mimeType?: string): boolean {
+  if (!mimeType) return false;
+  return SAFE_RASTER_IMAGE_MIMES.has(mimeType.split(';')[0].trim().toLowerCase());
+}
+
+function normalizeSafeRasterImageMime(mimeType: string | undefined, filePath?: string): string | null {
+  if (mimeType) {
+    const base = mimeType.split(';')[0].trim().toLowerCase();
+    if (base === 'image/jpg') return 'image/jpeg';
+    if (SAFE_RASTER_IMAGE_MIMES.has(base)) return base;
+    // Reject SVG and any non-raster image/non-image MIME explicitly (defense against same-origin SVG XSS).
+    return null;
+  }
+  if (filePath) {
+    const ext = path.extname(filePath).toLowerCase();
+    if (!SAFE_RASTER_IMAGE_EXTS.has(ext)) return null;
+    return mimeFromImagePath(filePath);
+  }
+  return null;
+}
+
+function hasBlockedMediaSegment(resolvedPath: string): boolean {
+  const segments = resolvedPath.toLowerCase().split(/[\\/]+/).filter(Boolean);
+  return segments.some((s) => BLOCKED_MEDIA_DIR_SEGMENTS.has(s));
+}
+
 function getAllowedImageRoots(): string[] {
   const home = os.homedir();
   return [
@@ -278,13 +326,18 @@ function getAllowedImageRoots(): string[] {
     LEGACY_UPLOADS_DIR,
     path.resolve(os.tmpdir(), 'multiagent-uploads'),
     path.resolve(os.tmpdir(), 'multiagent-pdf-pages'),
-    path.resolve(home, '.codex'),
-    path.resolve(home, '.claude'),
+    // Narrow to dedicated image subdirectories only — never expose whole ~/.codex or ~/.claude
+    // (which contain auth.json, config.toml, .credentials.json, settings.json).
+    path.resolve(home, '.codex', 'images'),
+    path.resolve(home, '.codex', 'tmp'),
+    path.resolve(home, '.codex', 'visualizations'),
+    path.resolve(home, '.claude', 'image-cache'),
   ].map((p) => `${p.toLowerCase()}${path.sep}`);
 }
 
 function isAllowedImagePath(filePath: string): boolean {
   const resolved = path.resolve(filePath).toLowerCase();
+  if (hasBlockedMediaSegment(resolved)) return false;
   return getAllowedImageRoots().some((root) => resolved.startsWith(root));
 }
 
@@ -403,6 +456,10 @@ class BridgeMediaStore {
       return null;
     }
     if (!isAllowedImagePath(resolved) || !fs.existsSync(resolved)) return null;
+    const ext = path.extname(resolved).toLowerCase();
+    if (!SAFE_RASTER_IMAGE_EXTS.has(ext)) return null;
+    const mime = normalizeSafeRasterImageMime(mimeType, resolved);
+    if (!mime) return null;
     let sizeBytes: number;
     let mtimeMs: number;
     try {
@@ -413,7 +470,6 @@ class BridgeMediaStore {
     } catch {
       return null;
     }
-    const mime = mimeType && mimeType.startsWith('image/') ? mimeType : mimeFromImagePath(resolved);
     const id = makeCanonicalFileMediaId(resolved, sizeBytes, mtimeMs);
     this.put({
       id,
@@ -446,6 +502,7 @@ class BridgeMediaStore {
       return null;
     }
     if (!isAllowedImagePath(resolved) || !fs.existsSync(resolved)) return null;
+    if (!SAFE_VIDEO_EXTS.has(path.extname(resolved).toLowerCase())) return null;
     let sizeBytes: number | undefined;
     try {
       const st = fs.statSync(resolved);
@@ -487,7 +544,11 @@ class BridgeMediaStore {
     } catch {
       return null;
     }
-    if (!fs.existsSync(resolved)) return null;
+    if (!fs.existsSync(resolved) || hasBlockedMediaSegment(resolved)) return null;
+    const ext = path.extname(resolved).toLowerCase();
+    if (!SAFE_RASTER_IMAGE_EXTS.has(ext)) return null;
+    const mime = normalizeSafeRasterImageMime(mimeType, resolved);
+    if (!mime) return null;
     let sizeBytes: number;
     let mtimeMs: number;
     try {
@@ -498,7 +559,6 @@ class BridgeMediaStore {
     } catch {
       return null;
     }
-    const mime = mimeType && mimeType.startsWith('image/') ? mimeType : mimeFromImagePath(resolved);
     const id = makeCanonicalFileMediaId(resolved, sizeBytes, mtimeMs);
     this.put({
       id,
@@ -526,7 +586,8 @@ class BridgeMediaStore {
     const clean = (base64 || '').trim();
     if (!clean || clean.length < 32) return null;
     if (clean.length > MAX_INLINE_BASE64_CHARS) return null;
-    const mime = mimeType && mimeType.startsWith('image/') ? mimeType : 'image/jpeg';
+    const mime = normalizeSafeRasterImageMime(mimeType || 'image/jpeg');
+    if (!mime) return null;
     const hashSeed = seedHint
       ? `b64:${seedHint}:${clean.length}:${clean.slice(0, 64)}:${clean.slice(-64)}`
       : `b64:${clean.length}:${clean.slice(0, 96)}:${clean.slice(-96)}`;

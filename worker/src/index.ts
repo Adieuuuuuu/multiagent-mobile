@@ -9,6 +9,7 @@ import {
   verifySessionToken,
 } from './auth.js';
 import { RelayHub } from './hub-do.js';
+import { isAllowedPushEndpoint, isValidPushSubscriptionKeys } from './web-push.js';
 
 export { RelayHub };
 
@@ -24,7 +25,17 @@ export interface Env {
 }
 
 const VALID_AGENTS = new Set(['antigravity', 'claude', 'codex']);
-const VALID_SESSION_PREFIX = /^(antigravity|claude|codex):[^\s/\\]{1,180}$/;
+const VALID_SESSION_PREFIX = /^(antigravity|claude|codex):(?!\.\.?$)(?!.*\.\.)[^\s/\\]{1,180}$/;
+const SAFE_MEDIA_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/bmp',
+  'image/avif',
+]);
+const ALLOWED_CORS_HEADERS =
+  'content-type, x-r2-key, x-r2-upload-id, x-part-number, x-file-mime, x-chunk-offset, x-upload-id';
 const VALID_UPLOAD_ID = /^[0-9a-f-]{16,64}$/i;
 const VALID_MEDIA_ID = /^m_[0-9a-f]{12,24}$/i;
 const VALID_R2_UUID = /^[0-9a-f-]{36}$/i;
@@ -509,7 +520,7 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
       const thumb = url.searchParams.get('thumb') === '1' ? '1' : '0';
       const preferWebp = /\bimage\/webp\b/i.test(request.headers.get('Accept') || '');
       const fmt = preferWebp ? 'webp' : 'orig';
-      const edgeCache = (caches as unknown as { default?: Cache }).default;
+      const edgeCache = typeof caches !== 'undefined' ? (caches as unknown as { default?: Cache }).default : undefined;
       const cacheNs = await computeMediaCacheNamespace(env.SESSION_SECRET);
       // IMPORTANT: Cloudflare caches.default ONLY persists keys on the active zone's own hostname (`url.origin`).
       // Using a synthetic `.internal` hostname caused silent cache misses on every single request.
@@ -522,10 +533,16 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
         const hit = await edgeCache.match(cacheKey).catch(() => undefined);
         if (hit) {
           const hitHeaders = new Headers(hit.headers);
+          const hitCt = (hitHeaders.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
+          if (!SAFE_MEDIA_IMAGE_MIMES.has(hitCt)) {
+            hitHeaders.set('Content-Type', 'application/octet-stream');
+            hitHeaders.set('Content-Disposition', 'attachment');
+          }
           hitHeaders.set('Cache-Control', 'private, max-age=86400, immutable');
           hitHeaders.set('Vary', 'Accept');
           hitHeaders.set('X-Media-Cache', 'HIT');
           hitHeaders.set('X-Content-Type-Options', 'nosniff');
+          hitHeaders.set('Content-Security-Policy', "default-src 'none'; sandbox");
           return new Response(hit.body, { status: 200, headers: hitHeaders });
         }
       }
@@ -536,8 +553,10 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
         return proxyDoJson(res);
       }
       const bytes = await res.arrayBuffer();
-      const ct = res.headers.get('Content-Type') || 'image/jpeg';
-      if (edgeCache && bytes.byteLength > 0 && bytes.byteLength <= 1_200_000 && ctx?.waitUntil) {
+      const rawCt = (res.headers.get('Content-Type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
+      const isSafeRaster = SAFE_MEDIA_IMAGE_MIMES.has(rawCt);
+      const ct = isSafeRaster ? rawCt : 'application/octet-stream';
+      if (isSafeRaster && edgeCache && bytes.byteLength > 0 && bytes.byteLength <= 1_200_000 && ctx?.waitUntil) {
         ctx.waitUntil(
           edgeCache
             .put(
@@ -554,16 +573,19 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
             .catch(() => {})
         );
       }
+      const mediaHeaders: Record<string, string> = {
+        'Content-Type': ct,
+        'Content-Length': String(bytes.byteLength),
+        'Cache-Control': 'private, max-age=86400, immutable',
+        'Vary': 'Accept',
+        'X-Media-Cache': 'MISS',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+      };
+      if (!isSafeRaster) mediaHeaders['Content-Disposition'] = 'attachment';
       return new Response(bytes, {
         status: 200,
-        headers: {
-          'Content-Type': ct,
-          'Content-Length': String(bytes.byteLength),
-          'Cache-Control': 'private, max-age=86400, immutable',
-          'Vary': 'Accept',
-          'X-Media-Cache': 'MISS',
-          'X-Content-Type-Options': 'nosniff',
-        },
+        headers: mediaHeaders,
       });
     }
 
@@ -583,7 +605,7 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
       const keys = (body.keys && typeof body.keys === 'object' ? body.keys : {}) as Record<string, unknown>;
       const p256dh = typeof keys.p256dh === 'string' ? keys.p256dh.trim() : '';
       const auth = typeof keys.auth === 'string' ? keys.auth.trim() : '';
-      if (!endpoint.startsWith('https://') || endpoint.length > 1000 || !p256dh || !auth) {
+      if (!isAllowedPushEndpoint(endpoint, url.origin) || !isValidPushSubscriptionKeys(p256dh, auth)) {
         return jsonNoStore({ error: '无效的 Web Push 订阅数据' }, 400);
       }
       const res = await hub.fetch('https://hub/push/subscribe', {
@@ -874,14 +896,18 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
         const binStr = atob(info.base64);
         const bytes = new Uint8Array(binStr.length);
         for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+        const dlMime = info.mimeType || 'application/octet-stream';
+        const dlCsp = /^application\/pdf\b/i.test(dlMime) ? "default-src 'none'" : "default-src 'none'; sandbox";
         return new Response(bytes, {
           status: 200,
           headers: {
-            'Content-Type': info.mimeType || 'application/octet-stream',
+            'Content-Type': dlMime,
             'Content-Disposition': disp,
             'Content-Length': String(bytes.byteLength),
             'Cache-Control': 'private, no-store',
             'X-Content-Type-Options': 'nosniff',
+            'X-Frame-Options': 'DENY',
+            'Content-Security-Policy': dlCsp,
           },
         });
       }
@@ -915,16 +941,20 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
             })
             .catch(() => {});
           if (ctx?.waitUntil) ctx.waitUntil(pipePromise);
+          const rangeMime = info.mimeType || rangeObj.httpMetadata?.contentType || 'application/octet-stream';
+          const rangeCsp = /^application\/pdf\b/i.test(rangeMime) ? "default-src 'none'" : "default-src 'none'; sandbox";
           return new Response(readable, {
             status: 206,
             headers: {
-              'Content-Type': info.mimeType || rangeObj.httpMetadata?.contentType || 'application/octet-stream',
+              'Content-Type': rangeMime,
               'Content-Disposition': disp,
               'Content-Range': `bytes ${parsedRange.start}-${actualEnd}/${head.size}`,
               'Content-Length': String(actualLen),
               'Accept-Ranges': 'bytes',
               'Cache-Control': 'private, no-store',
               'X-Content-Type-Options': 'nosniff',
+              'X-Frame-Options': 'DENY',
+              'Content-Security-Policy': rangeCsp,
             },
           });
         }
@@ -942,15 +972,19 @@ async function handleRequest(request: Request, env: Env, ctx?: ExecutionContext)
         if (ctx?.waitUntil) {
           ctx.waitUntil(pipePromise);
         }
+        const fullMime = info.mimeType || obj.httpMetadata?.contentType || 'application/octet-stream';
+        const fullCsp = /^application\/pdf\b/i.test(fullMime) ? "default-src 'none'" : "default-src 'none'; sandbox";
         return new Response(readable, {
           status: 200,
           headers: {
-            'Content-Type': info.mimeType || obj.httpMetadata?.contentType || 'application/octet-stream',
+            'Content-Type': fullMime,
             'Content-Disposition': disp,
             'Content-Length': String(obj.size),
             'Accept-Ranges': 'bytes',
             'Cache-Control': 'private, no-store',
             'X-Content-Type-Options': 'nosniff',
+            'X-Frame-Options': 'DENY',
+            'Content-Security-Policy': fullCsp,
           },
         });
       }
@@ -1592,16 +1626,13 @@ export default {
       if (!corsOrigin) {
         return new Response(null, { status: 403, headers: { 'Cache-Control': 'no-store' } });
       }
-      const requestedHeaders = (request.headers.get('Access-Control-Request-Headers') || 'Content-Type')
-        .replace(/[\r\n]/g, '')
-        .slice(0, 600);
       return new Response(null, {
         status: 204,
         headers: {
           'Access-Control-Allow-Origin': corsOrigin,
           'Access-Control-Allow-Credentials': 'true',
           'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-          'Access-Control-Allow-Headers': requestedHeaders,
+          'Access-Control-Allow-Headers': ALLOWED_CORS_HEADERS,
           'Access-Control-Max-Age': '86400',
           Vary: 'Origin',
           'Cache-Control': 'no-store',

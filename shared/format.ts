@@ -1107,7 +1107,7 @@ export function formatResetCountdown(resetIso: string | undefined, nowMs = Date.
 }
 
 /**
- * Exact local reset clock/date formatting:
+ * Exact local reset clock/date matching Adie's preference:
  * - Same-day / 5h limit: "Resets 16:30"
  * - Different day / weekly / monthly: "Resets 12月28日 16:30" (includes year only if different year)
  */
@@ -1135,6 +1135,27 @@ export function formatResetAbsoluteTime(
     return `Resets ${d.getMonth() + 1}月${d.getDate()}日 ${hh}:${mm}`;
   }
   return `Resets ${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${hh}:${mm}`;
+}
+
+/**
+ * Display order for quota buckets within a group: short rolling windows first
+ * (5h → daily → weekly → monthly); unknown windows keep their original order at the end.
+ * Applied uniformly to every agent group (Gemini / Claude & GPT / Codex).
+ */
+export function quotaWindowSortRank(window: string | undefined): number {
+  const w = (window || '').toLowerCase();
+  if (w === '5h') return 0;
+  if (w === 'daily' || w === 'day') return 1;
+  if (w === 'weekly') return 2;
+  if (w === 'monthly') return 3;
+  return 9;
+}
+
+export function sortQuotaBuckets<T extends { window: string }>(buckets: readonly T[]): T[] {
+  return buckets
+    .map((bucket, index) => ({ bucket, index, rank: quotaWindowSortRank(bucket.window) }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map((entry) => entry.bucket);
 }
 
 export function formatTokens(n: number): string {
@@ -1662,6 +1683,16 @@ const SESSION_STATUS_GROUPS: Array<{ key: SessionStatusGroupKey; label: string }
 ];
 
 /**
+ * Home/list "running" derives from the main turn status only. Outliving background work
+ * (`hasRunningSubagents` with status idle) does not make the main conversation running
+ * (matches Claude Desktop: the reply is finished while background tasks keep running);
+ * Antigravity / Codex still promote `status` to running themselves when their work is active.
+ */
+export function isSessionRunning(session: Pick<SessionSummary, 'status'>): boolean {
+  return session.status === 'running' || session.status === 'cancelling';
+}
+
+/**
  * Status grouping mirroring Antigravity desktop sidebar (Needs Input -> Running -> Unread -> Idle):
  * fixed group order, empty groups omitted, and sessions inside each group stay strictly newest-first
  * (unread is never floated above read sessions inside Idle). Pinned sessions are excluded upstream.
@@ -1681,7 +1712,7 @@ export function groupSessionsByStatus(
   };
   for (const s of sorted) {
     if (s.status === 'waiting') buckets.blocked.push(s);
-    else if (s.status === 'running' || s.status === 'cancelling' || s.hasRunningSubagents) buckets.running.push(s);
+    else if (isSessionRunning(s)) buckets.running.push(s);
     else if (unreadIds?.has(s.id)) buckets.unread.push(s);
     else buckets.idle.push(s);
   }
@@ -1742,7 +1773,15 @@ export function parsePrefixedSessionId(prefixed: string): { agent: 'antigravity'
   if (idx <= 0) return null;
   const agent = prefixed.slice(0, idx);
   const nativeId = prefixed.slice(idx + 1);
-  if ((agent === 'antigravity' || agent === 'claude' || agent === 'codex') && nativeId.length > 0) {
+  if (
+    (agent === 'antigravity' || agent === 'claude' || agent === 'codex') &&
+    nativeId.length > 0 &&
+    nativeId.length <= 180 &&
+    nativeId !== '.' &&
+    nativeId !== '..' &&
+    !nativeId.includes('..') &&
+    !/[\s/\\]/.test(nativeId)
+  ) {
     return { agent, nativeId };
   }
   return null;

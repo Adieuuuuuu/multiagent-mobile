@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type TouchEvent } from 'react';
 import { basenameFromPath, formatBytes } from '@shared/format';
 import type { AgentId, DesktopImageRef, MessageAttachment, ModelOption } from '@shared/protocol';
 import { api, DOCUMENT_FILE_ACCEPT } from '../api';
@@ -106,6 +106,24 @@ interface SideQuestionSheetProps {
   onOpenFilePath?: (filePath: string) => void;
   onNotify: (msg: string) => void;
   onClose: () => void;
+}
+
+function readPanelTranslateY(el: HTMLElement | null): number {
+  if (!el) return 0;
+  const t = window.getComputedStyle(el).transform;
+  if (!t || t === 'none') return 0;
+  try {
+    return new DOMMatrixReadOnly(t).m42 || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function readDimOpacity(el: HTMLElement | null): number {
+  if (!el) return 1;
+  const v = parseFloat(window.getComputedStyle(el).opacity);
+  if (!Number.isFinite(v)) return 1;
+  return Math.min(1, Math.max(0, v));
 }
 
 export function SideQuestionSheet({
@@ -328,27 +346,174 @@ export function SideQuestionSheet({
   const [closing, setClosing] = useState(false);
   const [dragY, setDragY] = useState(0);
   const [dragging, setDragging] = useState(false);
+  const [snapping, setSnapping] = useState(false);
+  const [dismissTargetY, setDismissTargetY] = useState<number | null>(null);
+  // Once the user drags, JS drives every transform/dim transition inline so the CSS enter
+  // animations can never replay from translateY(100%) on snap-back or close.
+  const [interacted, setInteracted] = useState(false);
   const dragStartYRef = useRef<number | null>(null);
   const dragStartTimeRef = useRef<number>(0);
+  const dragActiveRef = useRef<boolean>(false);
+  const dragYRef = useRef<number>(0);
+  const dragBaseYRef = useRef<number>(0);
+  // Anchor dim opacity + offset at drag latch so grabbing mid-enter/mid-snap-back stays continuous.
+  const dragDimBaseRef = useRef<number>(1);
+  const dragDimBaseYRef = useRef<number>(0);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const dimRef = useRef<HTMLDivElement | null>(null);
+  const snapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dismissedBySwipeRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (open) {
+      if (snapTimerRef.current) {
+        clearTimeout(snapTimerRef.current);
+        snapTimerRef.current = null;
+      }
+      dismissedBySwipeRef.current = false;
+      dragStartYRef.current = null;
+      dragActiveRef.current = false;
       setMounted(true);
       setClosing(false);
       setDragY(0);
+      dragYRef.current = 0;
       setDragging(false);
+      setSnapping(false);
+      setDismissTargetY(null);
+      setInteracted(false);
     } else if (mounted) {
+      dragStartYRef.current = null;
+      dragActiveRef.current = false;
+      if (snapTimerRef.current) {
+        clearTimeout(snapTimerRef.current);
+        snapTimerRef.current = null;
+      }
       setClosing(true);
       setDragging(false);
+      setSnapping(false);
       const t = setTimeout(() => {
         setMounted(false);
         setClosing(false);
         setDragY(0);
+        dragYRef.current = 0;
+        setSnapping(false);
+        setDismissTargetY(null);
+        setInteracted(false);
+        dismissedBySwipeRef.current = false;
       }, 210);
       return () => clearTimeout(t);
     }
     return undefined;
   }, [open]);
+
+  useEffect(
+    () => () => {
+      if (snapTimerRef.current) clearTimeout(snapTimerRef.current);
+    },
+    []
+  );
+
+  const beginSideDrag = (clientY: number) => {
+    if (closing || !open) return;
+    dragStartYRef.current = clientY;
+    dragStartTimeRef.current = performance.now();
+    dragActiveRef.current = false;
+  };
+
+  const moveSideDrag = (clientY: number, e: TouchEvent) => {
+    if (closing || !open) {
+      dragStartYRef.current = null;
+      dragActiveRef.current = false;
+      return;
+    }
+    if (dragStartYRef.current === null) return;
+    const dy = clientY - dragStartYRef.current;
+    if (!dragActiveRef.current) {
+      if (dy <= 6) return;
+      dragActiveRef.current = true;
+      const startOffset = Math.max(0, readPanelTranslateY(panelRef.current));
+      dragBaseYRef.current = Math.max(0, startOffset - dy);
+      dragDimBaseRef.current = readDimOpacity(dimRef.current);
+      dragDimBaseYRef.current = startOffset;
+      if (snapTimerRef.current) {
+        clearTimeout(snapTimerRef.current);
+        snapTimerRef.current = null;
+      }
+      setSnapping(false);
+      setInteracted(true);
+      setDragging(true);
+    }
+    if (e.cancelable) e.preventDefault();
+    const clamped = Math.max(0, dragBaseYRef.current + dy);
+    dragYRef.current = clamped;
+    setDragY(clamped);
+  };
+
+  const endSideDrag = () => {
+    if (closing || !open) {
+      dragStartYRef.current = null;
+      dragActiveRef.current = false;
+      setDragging(false);
+      return;
+    }
+    if (dragStartYRef.current === null) return;
+    const wasActive = dragActiveRef.current;
+    const dist = dragYRef.current;
+    const elapsed = Math.max(16, performance.now() - dragStartTimeRef.current);
+    dragStartYRef.current = null;
+    dragActiveRef.current = false;
+    setDragging(false);
+    if (!wasActive) return;
+    if (dist >= 84 || (dist >= 36 && dist / elapsed >= 0.55)) {
+      if (dismissedBySwipeRef.current) return;
+      dismissedBySwipeRef.current = true;
+      if (snapTimerRef.current) {
+        clearTimeout(snapTimerRef.current);
+        snapTimerRef.current = null;
+      }
+      setSnapping(false);
+      const panelHeight = panelRef.current?.offsetHeight ?? 0;
+      setDismissTargetY(Math.max(dist, panelHeight));
+      setClosing(true);
+      onClose();
+    } else if (dist > 0) {
+      setSnapping(true);
+      if (snapTimerRef.current) clearTimeout(snapTimerRef.current);
+      snapTimerRef.current = setTimeout(() => {
+        snapTimerRef.current = null;
+        setSnapping(false);
+        setDragY(0);
+        dragYRef.current = 0;
+      }, 240);
+    } else {
+      dragYRef.current = 0;
+      setDragY(0);
+    }
+  };
+
+  const cancelSideDrag = () => {
+    dragStartYRef.current = null;
+    if (closing || !open) {
+      dragActiveRef.current = false;
+      setDragging(false);
+      return;
+    }
+    if (!dragActiveRef.current) return;
+    dragActiveRef.current = false;
+    setDragging(false);
+    if (dragYRef.current > 0) {
+      setSnapping(true);
+      if (snapTimerRef.current) clearTimeout(snapTimerRef.current);
+      snapTimerRef.current = setTimeout(() => {
+        snapTimerRef.current = null;
+        setSnapping(false);
+        setDragY(0);
+        dragYRef.current = 0;
+      }, 240);
+    } else {
+      setDragY(0);
+    }
+  };
 
   if (!mounted || !activeTab) return null;
 
@@ -681,6 +846,46 @@ export function SideQuestionSheet({
     }
   };
 
+  const isDragClosing = closing && dismissTargetY !== null;
+  const dimOpacity = Math.max(
+    0.15,
+    Math.min(1, dragDimBaseRef.current - (dragY - dragDimBaseYRef.current) / 360)
+  );
+  // The dim lives on its own layer (.sheet-dim) so fading it never lowers the panel's opacity:
+  // the drawer stays 100% opaque while the backdrop brightens behind it.
+  const dimStyle: CSSProperties | undefined = dragging
+    ? { opacity: dimOpacity, transition: 'none' }
+    : isDragClosing
+      ? { opacity: 0, transition: 'opacity 210ms cubic-bezier(0.32, 0, 0.67, 0)' }
+      : snapping
+        ? { opacity: 1, transition: 'opacity 220ms cubic-bezier(0.22, 1, 0.36, 1)' }
+        : closing && interacted
+          ? { opacity: 0, transition: 'opacity 210ms cubic-bezier(0.32, 0, 0.67, 0)' }
+          : undefined;
+
+  const panelStyle: CSSProperties | undefined = dragging
+    ? { transform: `translate3d(0, ${Math.round(dragY)}px, 0)`, transition: 'none' }
+    : isDragClosing && dismissTargetY !== null
+      ? {
+          transform: `translate3d(0, ${Math.round(dismissTargetY)}px, 0)`,
+          transition: 'transform 210ms cubic-bezier(0.32, 0, 0.67, 0)',
+        }
+      : snapping
+        ? {
+            transform: 'translate3d(0, 0px, 0)',
+            transition: 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
+          }
+        : closing && interacted
+          ? {
+              transform: 'translate3d(0, 100%, 0)',
+              transition: 'transform 210ms cubic-bezier(0.32, 0, 0.67, 0)',
+            }
+          : undefined;
+
+  const suppressCssAnim = interacted;
+  const backdropClasses = `sheet-backdrop side-q-backdrop ${suppressCssAnim ? 'no-enter-anim' : ''} ${closing ? 'is-closing' : 'is-open'}`.trim();
+  const panelClasses = `sheet-panel side-q-panel ${suppressCssAnim ? 'no-enter-anim' : ''} ${isDragClosing ? 'is-drag-closing' : closing ? 'is-closing' : 'is-open'} ${dragging ? 'is-dragging' : ''}`.trim();
+
   return (
     <>
     <input
@@ -724,8 +929,7 @@ export function SideQuestionSheet({
     />
 
     <div
-      className={`sheet-backdrop side-q-backdrop ${closing ? 'is-closing' : 'is-open'}`}
-      style={dragging && dragY > 0 ? { opacity: Math.max(0.15, 1 - dragY / 360), transition: 'none' } : undefined}
+      className={backdropClasses}
       role="dialog"
       aria-modal="true"
       aria-label="Side Question"
@@ -734,51 +938,18 @@ export function SideQuestionSheet({
         if (e.target === e.currentTarget && !closing) onClose();
       }}
     >
-      <div
-        className={`sheet-panel side-q-panel ${closing ? 'is-closing' : 'is-open'} ${dragging ? 'is-dragging' : ''}`}
-        style={
-          dragging && dragY > 0
-            ? { transform: `translate3d(0, ${Math.round(dragY)}px, 0)`, transition: 'none' }
-            : closing && dragY > 0
-              ? { transform: 'translate3d(0, 100%, 0)', transition: 'transform 210ms cubic-bezier(0.32, 0, 0.67, 0)' }
-              : undefined
-        }
-      >
+      <div ref={dimRef} className="sheet-dim" aria-hidden="true" style={dimStyle} />
+      <div ref={panelRef} className={panelClasses} style={panelStyle}>
         <div
           className="sheet-drag-zone"
           onTouchStart={(e) => {
-            if (e.touches.length === 1 && !closing) {
-              dragStartYRef.current = e.touches[0].clientY;
-              dragStartTimeRef.current = performance.now();
-            }
+            if (e.touches.length === 1) beginSideDrag(e.touches[0].clientY);
           }}
           onTouchMove={(e) => {
-            if (dragStartYRef.current === null || e.touches.length !== 1) return;
-            const dy = e.touches[0].clientY - dragStartYRef.current;
-            if (dy > 6) {
-              if (e.cancelable) e.preventDefault();
-              setDragging(true);
-              setDragY(dy);
-            }
+            if (e.touches.length === 1) moveSideDrag(e.touches[0].clientY, e);
           }}
-          onTouchEnd={() => {
-            if (dragStartYRef.current === null) return;
-            const elapsed = Math.max(16, performance.now() - dragStartTimeRef.current);
-            const dist = dragY;
-            dragStartYRef.current = null;
-            setDragging(false);
-            if (dist >= 84 || (dist >= 36 && dist / elapsed >= 0.55)) {
-              setClosing(true);
-              onClose();
-            } else {
-              setDragY(0);
-            }
-          }}
-          onTouchCancel={() => {
-            dragStartYRef.current = null;
-            setDragging(false);
-            setDragY(0);
-          }}
+          onTouchEnd={endSideDrag}
+          onTouchCancel={cancelSideDrag}
         >
           <div className="sheet-handle" onClick={onClose} />
 

@@ -7,13 +7,12 @@ export function isActiveRunStatus(status: RunStatus): boolean {
   return status === 'running' || status === 'waiting' || status === 'cancelling';
 }
 
-/** Matches the Home row/group unread-dot rule: running/waiting sessions show their own status, not an unread dot. */
+/** Matches the Home row/group unread-dot rule (`isSessionRunning`): running/waiting sessions show their own status, not an unread dot. */
 export function canShowSessionUnreadDot(session: Pick<SessionSummary, 'status' | 'hasRunningSubagents'>): boolean {
   return (
     session.status !== 'running' &&
     session.status !== 'cancelling' &&
-    session.status !== 'waiting' &&
-    !session.hasRunningSubagents
+    session.status !== 'waiting'
   );
 }
 

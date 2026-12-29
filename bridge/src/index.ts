@@ -69,7 +69,12 @@ async function main() {
 
   // Local health & status endpoint on loopback only (127.0.0.1:4320) — bind immediately before initial snapshot finishes
   const server = http.createServer((req, res) => {
-    // Reject foreign Host headers (DNS rebinding protection) on the loopback control server.
+    // Reject browser cross-origin requests and foreign Host headers (DNS rebinding / CSRF protection).
+    if (req.headers.origin) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: 'Forbidden origin' }));
+      return;
+    }
     const host = String(req.headers.host || '').toLowerCase();
     if (
       host !== `127.0.0.1:${config.healthPort}` &&

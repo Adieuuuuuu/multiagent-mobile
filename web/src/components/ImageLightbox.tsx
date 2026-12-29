@@ -57,6 +57,7 @@ type TouchGestureState =
       moved: boolean;
       panning: boolean;
       hadMultiTouch: boolean;
+      startedOnImage: boolean;
     }
   | {
       kind: 'pinch';
@@ -71,6 +72,10 @@ const SAFE_IMAGE_SRC_RE =
 
 function isInteractiveTarget(target: EventTarget | null): boolean {
   return target instanceof Element && Boolean(target.closest('button, a'));
+}
+
+function isLightboxImageTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest('img.lightbox-img, img.lightbox-thumb-preview'));
 }
 
 export function ImageLightbox(props: ImageLightboxProps) {
@@ -115,6 +120,18 @@ function LightboxContent({
   const lastTapRef = useRef<TapRecord | null>(null);
   const lastTouchEndMsRef = useRef(0);
   const mouseDragRef = useRef<{ startX: number; startY: number; startTx: number; startTy: number } | null>(null);
+  const mouseDownRef = useRef<{ x: number; y: number; onImage: boolean } | null>(null);
+  // Consumers pass inline arrows; keep the latest callback without re-binding native gesture listeners.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  // Ignore repeat close requests while the fade-out animation is still on screen (backdrop keeps
+  // swallowing pointer events during that window so a second tap never leaks to the UI underneath).
+  const closingRef = useRef(closing);
+  closingRef.current = closing;
+  const requestClose = useCallback(() => {
+    if (closingRef.current) return;
+    onCloseRef.current();
+  }, []);
 
   const applyTransform = useCallback((next: ZoomTransform, withAnimation: boolean) => {
     transformRef.current = next;
@@ -210,8 +227,9 @@ function LightboxContent({
   }, [safeDataUrl, applyTransform, getGeometry]);
 
   // Native non-passive touch / WebKit gesture / wheel listeners on the stage:
-  // - Single tap: intentionally no-op (no zoom, no close).
-  // - Double tap: toggle zoom (2.5x around tap point <-> 1x).
+  // - Single tap on the image: intentionally no-op (no zoom, no close).
+  // - Single tap on the blank stage around the image: closes the lightbox.
+  // - Double tap on the image: toggle zoom (2.5x around tap point <-> 1x).
   // - Two-finger pinch: continuous scale & pan around finger midpoint, snapping cleanly on release.
   // - Single-finger drag: pan when zoomed, prev/next gallery swipe when unzoomed.
   useEffect(() => {
@@ -234,7 +252,7 @@ function LightboxContent({
     };
 
     const onTouchStart = (e: TouchEvent) => {
-      if (isInteractiveTarget(e.target)) return;
+      if (closingRef.current || isInteractiveTarget(e.target)) return;
       if (e.touches.length >= 2) {
         e.preventDefault();
         startPinchFromTouches(e.touches);
@@ -254,11 +272,13 @@ function LightboxContent({
           moved: false,
           panning: isZoomedTransform(cur),
           hadMultiTouch: false,
+          startedOnImage: isLightboxImageTarget(e.target),
         };
       }
     };
 
     const onTouchMove = (e: TouchEvent) => {
+      if (closingRef.current) return;
       const g = gestureRef.current;
       if (g.kind === 'none') return;
 
@@ -308,6 +328,7 @@ function LightboxContent({
 
     const onTouchEnd = (e: TouchEvent) => {
       lastTouchEndMsRef.current = Date.now();
+      if (closingRef.current) return;
       const g = gestureRef.current;
       if (g.kind === 'none') return;
 
@@ -330,6 +351,7 @@ function LightboxContent({
             moved: true,
             panning: zoomedNow,
             hadMultiTouch: true,
+            startedOnImage: false,
           };
           return;
         }
@@ -360,6 +382,13 @@ function LightboxContent({
       const elapsed = Date.now() - g.startTime;
 
       if (!g.moved && dist <= TAP_MAX_MOVE_PX && elapsed <= TAP_MAX_DURATION_MS) {
+        if (!g.startedOnImage) {
+          // Tap on blank space around the image: close the preview immediately.
+          lastTapRef.current = null;
+          e.preventDefault();
+          requestClose();
+          return;
+        }
         const now = Date.now();
         const currTap: TapRecord = { time: now, x: touch.clientX, y: touch.clientY };
         if (isDoubleTap(lastTapRef.current, currTap)) {
@@ -368,7 +397,7 @@ function LightboxContent({
           const next = toggleDoubleTapZoom(transformRef.current, touch.clientX, touch.clientY, getGeometry());
           applyTransform(next, true);
         } else {
-          // Single tap: record timestamp/position for potential double-tap, otherwise do nothing.
+          // Single tap on the image: record timestamp/position for potential double-tap, otherwise do nothing.
           lastTapRef.current = currTap;
         }
         return;
@@ -395,7 +424,7 @@ function LightboxContent({
 
     // Support trackpad pinch (ctrlKey/metaKey + wheel) on desktop / iPad trackpad.
     const onWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey && !e.metaKey) return;
+      if (closingRef.current || (!e.ctrlKey && !e.metaKey)) return;
       e.preventDefault();
       const cur = transformRef.current;
       const factor = Math.exp(-e.deltaY * 0.01);
@@ -424,7 +453,7 @@ function LightboxContent({
       stageEl.removeEventListener('gesturechange', preventWebKitGesture);
       stageEl.removeEventListener('wheel', onWheel);
     };
-  }, [safeDataUrl, applyTransform, getGeometry]);
+  }, [safeDataUrl, applyTransform, getGeometry, requestClose]);
 
   // Desktop mouse drag panning while zoomed.
   useEffect(() => {
@@ -460,7 +489,7 @@ function LightboxContent({
         // Capture-phase so Escape closes only the lightbox, not the sheet underneath it.
         e.stopImmediatePropagation();
         e.stopPropagation();
-        onClose();
+        requestClose();
       } else if (e.key === 'ArrowLeft' && canPrev) {
         e.preventDefault();
         setActiveIdx((i) => Math.max(0, i - 1));
@@ -471,7 +500,7 @@ function LightboxContent({
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [safeDataUrl, onClose, canPrev, canNext, validGallery.length]);
+  }, [safeDataUrl, requestClose, canPrev, canNext, validGallery.length]);
 
   if (!currentImage || !safeDataUrl) return null;
 
@@ -479,6 +508,7 @@ function LightboxContent({
   const sizeLabel = formatBytes(currentImage.sizeBytes);
 
   const handleShare = async () => {
+    if (closingRef.current) return;
     try {
       if (navigator.share) {
         const res = await fetch(safeDataUrl, { credentials: 'include' });
@@ -510,7 +540,7 @@ function LightboxContent({
           className="lightbox-circle-btn"
           aria-label="关闭预览"
           data-testid="lightbox-close-btn"
-          onClick={onClose}
+          onClick={requestClose}
         >
           <IconBack size={20} />
         </button>
@@ -543,14 +573,29 @@ function LightboxContent({
         ref={stageRef}
         className={`lightbox-stage ${zoomed ? 'zoomed' : ''}`}
         data-testid="lightbox-stage"
+        onClick={(e) => {
+          const down = mouseDownRef.current;
+          mouseDownRef.current = null;
+          if (closing) return;
+          if (isInteractiveTarget(e.target) || isLightboxImageTarget(e.target)) return;
+          if (Date.now() - lastTouchEndMsRef.current < 500) return;
+          // Press started on the image, or turned into a drag (pan / accidental mouse movement):
+          // never treat that as a blank-area tap.
+          if (down && (down.onImage || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 6)) return;
+          requestClose();
+        }}
         onDoubleClick={(e) => {
-          if (isInteractiveTarget(e.target)) return;
+          if (closing) return;
+          if (isInteractiveTarget(e.target) || !isLightboxImageTarget(e.target)) return;
           if (Date.now() - lastTouchEndMsRef.current < 500) return;
           const next = toggleDoubleTapZoom(transformRef.current, e.clientX, e.clientY, getGeometry());
           applyTransform(next, true);
         }}
         onMouseDown={(e) => {
-          if (e.button !== 0 || isInteractiveTarget(e.target)) return;
+          mouseDownRef.current = e.button === 0
+            ? { x: e.clientX, y: e.clientY, onImage: isLightboxImageTarget(e.target) }
+            : null;
+          if (closing || e.button !== 0 || isInteractiveTarget(e.target)) return;
           if (!isZoomedTransform(transformRef.current)) return;
           e.preventDefault();
           mouseDragRef.current = {

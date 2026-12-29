@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AgentId,
+  BridgeAlertEvent,
   ChatMessage,
   DesktopImageRef,
   HostSnapshot,
@@ -11,7 +12,16 @@ import type {
 import { normalizeUploadedMediaDisplayText } from '@shared/format';
 import { applySnapshotPatch } from '@shared/snapshot-diff';
 import { api, setUnauthorizedHandler, type StateResponse } from './api';
-import { clearSwitchingMarker, getWebSocketUrlFor, readSwitchingMarker, resolveDeviceMediaUrls } from './devices';
+import { arrayBufferToBase64Url } from './push';
+import {
+  LOCAL_DEVICE_ID,
+  clearSwitchingMarker,
+  getActiveDevice,
+  getWebSocketUrlFor,
+  readSwitchingMarker,
+  resolveDeviceMediaUrls,
+  setActiveDeviceId,
+} from './devices';
 import { AgentLogo } from './components/BrandIcons';
 import { ChatView, type PendingCreateState } from './components/ChatView';
 import { DevicesSheet, type ConnectionState } from './components/DevicesSheet';
@@ -354,6 +364,57 @@ export function App() {
     },
     [clearManySessionUnread]
   );
+
+  const agentNotificationIcon = (agent: string): string => {
+    if (agent === 'antigravity') return '/icons/agents/antigravity.png';
+    if (agent === 'claude') return '/icons/agents/claude-code.png';
+    if (agent === 'codex') return '/icons/agents/codex.png';
+    return '/icons/icon-192.png';
+  };
+
+  /**
+   * While the PWA is open (and its WebSocket is connected) the alert already arrived live over Cloudflare —
+   * don't wait for the browser push service (FCM, which is unreliable in mainland China). Show a local
+   * Android/Chrome system notification immediately; the later FCM push with the same alertId is deduped by SW.
+   */
+  const showLocalAlertNotification = useCallback(async (alert: BridgeAlertEvent) => {
+    if (getActiveDevice()) return; // Web Push + SW notifications are bound to the local PWA origin only
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !('Notification' in window)) return;
+    if (Notification.permission !== 'granted') return;
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription().catch(() => null);
+      if (!sub) return; // system notifications are off in Settings
+      if (alert.id) {
+        try {
+          reg.active?.postMessage({ type: 'MARK_ALERT_SHOWN', alertId: alert.id });
+        } catch {}
+      }
+      const d = new Date(alert.ts || Date.now());
+      const clock = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      const body = alert.kind === 'completed' ? `${clock} 完成 · ${alert.body}` : alert.body;
+      const options: Record<string, unknown> = {
+        body,
+        icon: agentNotificationIcon(alert.agent),
+        badge: '/icons/icon-192.png',
+        tag: `multiagent:${alert.sessionId}`,
+        renotify: true,
+        data: {
+          url: `/#chat/${encodeURIComponent(alert.sessionId)}`,
+          sessionId: alert.sessionId,
+          agent: alert.agent,
+          kind: alert.kind,
+          doneAt: alert.ts,
+          alertId: alert.id,
+        },
+      };
+      if (alert.ts > 0) options.timestamp = alert.ts;
+      // ServiceWorkerRegistration.showNotification is callable from the page in Chrome (incl. Android)
+      if (typeof reg.showNotification === 'function') {
+        await reg.showNotification(alert.title, options as NotificationOptions);
+      }
+    } catch {}
+  }, []);
 
   const viewedReadSyncRef = useRef<Map<string, number>>(new Map());
   const readTransportSentRef = useRef<Map<string, number>>(new Map());
@@ -1293,10 +1354,16 @@ export function App() {
         if (pairToken) {
           setLoginBusy(true);
           try {
-            await api.login({ pairToken });
-            params.delete('pair');
-            const cleanUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}${window.location.hash}`;
-            window.history.replaceState(window.history.state, '', cleanUrl);
+            // Pairing tokens belong strictly to the current page origin — never forward them to an active remote device.
+            const res = await fetch('/api/auth/login', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ pairToken }),
+            });
+            const data = (await res.json().catch(() => ({}))) as { error?: string };
+            if (!res.ok) throw new Error(data.error || '配对链接已失效，请重新生成');
+            if (getActiveDevice()) setActiveDeviceId(LOCAL_DEVICE_ID);
             if (active) {
               writeAuthHint(true);
               setAuthenticated(true);
@@ -1309,6 +1376,10 @@ export function App() {
               setLoginError(err instanceof Error ? err.message : '配对链接已失效，请重新生成');
               setLoginBusy(false);
             }
+          } finally {
+            params.delete('pair');
+            const cleanUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}${window.location.hash}`;
+            window.history.replaceState(window.history.state, '', cleanUrl);
           }
         }
         const st = await api.authStatus();
@@ -1336,22 +1407,26 @@ export function App() {
     };
   }, []);
 
-  // Web Push / browser system notifications are intentionally disabled: alerts show only as the in-app
-  // capsule. Retire any previously-registered push subscription on launch so the browser/OS stops firing
-  // system notifications (and the Worker drops the stale endpoint).
+  // Keep the Worker's copy of the Web Push subscription in sync on every launch (local origin only, so
+  // switching to a remote computer never pollutes its Worker with this origin's VAPID-bound subscription).
   useEffect(() => {
-    if (!authenticated) return;
+    if (!authenticated || getActiveDevice()) return;
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
-    if (!('PushManager' in window)) return;
+    if (!('PushManager' in window) || !('Notification' in window)) return;
+    if (Notification.permission !== 'granted') return;
     let active = true;
     void (async () => {
       try {
         const reg = await navigator.serviceWorker.ready;
         const sub = await reg.pushManager.getSubscription();
-        if (!sub) return;
-        const endpoint = sub.endpoint;
-        await sub.unsubscribe().catch(() => {});
-        if (active) await api.unsubscribePush({ endpoint }).catch(() => {});
+        if (!sub || !active) return;
+        await api.subscribePush({
+          endpoint: sub.endpoint,
+          keys: {
+            p256dh: arrayBufferToBase64Url(sub.getKey('p256dh')),
+            auth: arrayBufferToBase64Url(sub.getKey('auth')),
+          },
+        });
       } catch {}
     })();
     return () => {
@@ -1685,6 +1760,7 @@ export function App() {
               sessionId: alert.sessionId,
               alert: { agent: alert.agent, label, title: sessionTitle },
             });
+            void showLocalAlertNotification(alert);
           } else {
             syncSessionReadToHost(alert.sessionId);
             void loadSessionDetailRef.current?.(alert.sessionId, { silent: true });
@@ -3174,8 +3250,13 @@ export function App() {
         if (nav.view.kind !== 'chat') return;
         const sid = chatSid;
         await api.cancelTurn(sid);
+        optimisticRunningRef.current.delete(sid);
         notify('已发送停止指令');
-        await loadSessionDetail(sid);
+        try {
+          await loadSessionDetail(sid, { silent: true });
+        } catch {
+          // Stop already succeeded; let the next WS push or refresh reconcile the settled state.
+        }
       }}
       onAnnotate={async (patch) => {
         if (nav.view.kind !== 'chat') return;
@@ -3653,7 +3734,19 @@ export function App() {
         connectionState={connectionState}
         theme={theme}
         onChangeTheme={setTheme}
+        onNotify={notify}
         onLogout={async () => {
+          if (!getActiveDevice() && typeof navigator !== 'undefined' && 'serviceWorker' in navigator && 'PushManager' in window) {
+            try {
+              const reg = await navigator.serviceWorker.ready;
+              const sub = await reg.pushManager.getSubscription();
+              if (sub) {
+                const ep = sub.endpoint;
+                await sub.unsubscribe().catch(() => {});
+                await api.unsubscribePush({ endpoint: ep }).catch(() => {});
+              }
+            } catch {}
+          }
           await api.logout().catch(() => {});
           writeAuthHint(false);
           detailPendingRef.current = null;

@@ -1,4 +1,4 @@
-import { formatResetAbsoluteTime, formatTokens } from '@shared/format';
+import { formatResetAbsoluteTime, formatTokens, sortQuotaBuckets } from '@shared/format';
 import type { ContextWindowInfo, HostSnapshot, QuotaBucket } from '@shared/protocol';
 import { BottomSheet } from './BottomSheet';
 import { ProgressRing } from './BrandIcons';
@@ -96,7 +96,7 @@ export function UsageBody({ contextWindow, snapshot }: UsageBodyProps) {
           Array.from(grouped.entries()).map(([groupName, buckets]) => (
             <div key={groupName}>
               <div className="quota-group-title">{groupName}</div>
-              {buckets.map((b) => {
+              {sortQuotaBuckets(buckets).map((b) => {
                 const remPct = Math.round(b.remainingFraction * 100);
                 const isLow = remPct <= 15;
                 const resetLabel = formatResetAbsoluteTime(b.resetTime, b.window);

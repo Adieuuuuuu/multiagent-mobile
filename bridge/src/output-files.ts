@@ -79,9 +79,10 @@ export function collectSessionOutputFiles(opts: {
   const byPath = new Map<string, SessionArtifactFile>();
 
   // 1. Antigravity native brain artifacts (`~/.gemini/antigravity/brain/<nativeId>/*`)
-  if (opts.agent === 'antigravity' && opts.nativeId) {
-    const brainDir = path.join(os.homedir(), '.gemini', 'antigravity', 'brain', opts.nativeId);
-    if (fs.existsSync(brainDir)) {
+  if (opts.agent === 'antigravity' && opts.nativeId && !/[/\\]/.test(opts.nativeId) && opts.nativeId !== '.' && opts.nativeId !== '..' && !opts.nativeId.includes('..')) {
+    const brainRoot = path.resolve(os.homedir(), '.gemini', 'antigravity', 'brain');
+    const brainDir = path.resolve(brainRoot, opts.nativeId);
+    if (brainDir.toLowerCase().startsWith(`${brainRoot.toLowerCase()}${path.sep}`) && fs.existsSync(brainDir)) {
       try {
         for (const entry of fs.readdirSync(brainDir, { withFileTypes: true })) {
           if (entry.name.startsWith('.')) continue;
@@ -105,7 +106,7 @@ export function collectSessionOutputFiles(opts: {
   // 2. Files created during turns & deliverable files referenced in assistant replies
   const fileUrlRe = /file:\/\/\/[^\s)"'<>]+/gi;
   const winAbsRe = /([A-Za-z]:\\[^\s"'<>`*?|]+\.[A-Za-z0-9]{2,8})/g;
-  // Windows paths containing spaces (e.g. "Upload Files" or custom project folders):
+  // Windows paths containing spaces (this repo's own "agent mobile" folder, "Upload Files", etc.):
   // accept quoted/backticked paths and deliverable-extension paths on a line without quotes.
   const quotedWinRe = /["'`]([A-Za-z]:\\[^"'`\r\n<>|]+?\.[A-Za-z0-9]{2,8})["'`]/g;
   const spacedWinDeliverableRe =
